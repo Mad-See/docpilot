@@ -1,0 +1,35 @@
+{
+  "name": "DocPilot – Dokumenten-Ablage & PKV-Cockpit",
+  "short_name": "DocPilot",
+  "description": "Briefe scannen, analysieren, in Google Drive ablegen und PKV-/Beihilfe-Erstattungen tracken.",
+  "start_url": "./",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#F6F5F1",
+  "theme_color": "#155E4B",
+  "lang": "de",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ],
+  "share_target": {
+    "action": "./?share-target=1",
+    "method": "POST",
+    "enctype": "multipart/form-data",
+    "params": {
+      "title": "title",
+      "text": "text",
+      "url": "url",
+      "files": [
+        {
+          "name": "media",
+          "accept": ["image/*", "application/pdf", "message/rfc822", ".eml"]
+        }
+      ]
+    }
+  }
+}
