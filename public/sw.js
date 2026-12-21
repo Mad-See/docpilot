@@ -1,4 +1,4 @@
-const CACHE_NAME = 'docpilot-shell-v1';
+const CACHE_NAME = 'docpilot-shell-v2';
 const SHARE_CACHE = 'docpilot-share-v1';
 
 self.addEventListener('install', (event) => {
@@ -9,7 +9,19 @@ self.addEventListener('install', (event) => {
 });
 
 self.addEventListener('activate', (event) => {
-  event.waitUntil(self.clients.claim());
+  event.waitUntil(
+    (async () => {
+      // Purge any stale unencrypted shared medical files and old app caches
+      await caches.delete(SHARE_CACHE);
+      const keys = await caches.keys();
+      await Promise.all(
+        keys
+          .filter((k) => k !== CACHE_NAME && k !== SHARE_CACHE)
+          .map((k) => caches.delete(k))
+      );
+      await self.clients.claim();
+    })()
+  );
 });
 
 self.addEventListener('fetch', (event) => {

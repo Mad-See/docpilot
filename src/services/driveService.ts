@@ -1,9 +1,13 @@
 import { CONFIG_FILE_NAME, RULES_FILE_NAME } from '../data/driveFolders';
 import type { DocPilotConfig, LearningRule } from '../types';
+import { normalizeProfileType } from '../types';
 import { fetchWorkspaceApi } from './googleAuth';
 
 const DRIVE_API = 'https://www.googleapis.com/drive/v3';
 const DRIVE_UPLOAD_API = 'https://www.googleapis.com/upload/drive/v3';
+
+const PINNED_CONFIG_ID_KEY = 'docpilot_pinned_config_id';
+const PINNED_CONFIG_OWNER_KEY = 'docpilot_pinned_config_owner';
 
 export interface UploadedDriveFile {
   id: string;
@@ -11,24 +15,135 @@ export interface UploadedDriveFile {
   webViewLink?: string;
 }
 
-export async function loadAppConfigFromDrive(): Promise<DocPilotConfig | null> {
-  const q = encodeURIComponent(`name = '${CONFIG_FILE_NAME}' and trashed = false`);
-  const data = await fetchWorkspaceApi<{ files?: Array<{ id: string; name: string }> }>(
-    `${DRIVE_API}/files?q=${q}&fields=files(id,name)&orderBy=modifiedTime desc&pageSize=1`
+export interface PinnedConfigMeta {
+  fileId: string;
+  ownerEmail: string;
+}
+
+export interface LoadedDriveConfigResult {
+  config: DocPilotConfig;
+  fileId: string;
+  ownerEmail: string;
+  isOwnFile: boolean;
+  needsTrustConfirm: boolean;
+}
+
+interface DriveOwner {
+  emailAddress?: string;
+  me?: boolean;
+}
+
+interface DriveFileMeta {
+  id: string;
+  name: string;
+  trashed?: boolean;
+  owners?: DriveOwner[];
+}
+
+function escapeDriveQuery(val: string): string {
+  return val.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+}
+
+function normalizeLoadedConfig(raw: DocPilotConfig): DocPilotConfig {
+  return {
+    ...raw,
+    persons: Array.isArray(raw.persons)
+      ? raw.persons.map((p) => ({
+          ...p,
+          profileType: normalizeProfileType(p.profileType),
+        }))
+      : [],
+  };
+}
+
+export function getPinnedConfigMeta(): PinnedConfigMeta | null {
+  if (typeof window === 'undefined') return null;
+  const fileId = window.localStorage.getItem(PINNED_CONFIG_ID_KEY) || '';
+  if (!fileId) return null;
+  const ownerEmail = window.localStorage.getItem(PINNED_CONFIG_OWNER_KEY) || 'Unbekannt';
+  return { fileId, ownerEmail };
+}
+
+export function pinVerifiedConfig(fileId: string, ownerEmail: string): void {
+  if (typeof window === 'undefined') return;
+  window.localStorage.setItem(PINNED_CONFIG_ID_KEY, fileId);
+  window.localStorage.setItem(PINNED_CONFIG_OWNER_KEY, ownerEmail || 'Eigenes Konto');
+}
+
+export function clearPinnedConfigPin(): void {
+  if (typeof window === 'undefined') return;
+  window.localStorage.removeItem(PINNED_CONFIG_ID_KEY);
+  window.localStorage.removeItem(PINNED_CONFIG_OWNER_KEY);
+}
+
+/**
+ * Loads docpilot_config.json safely:
+ * 1) Reuses pinned file ID if previously verified and not trashed.
+ * 2) Otherwise prefers a file owned by the current user (`me === true`) and auto-pins it.
+ * 3) If only a shared config exists (e.g. spouse sharing the family Drive), returns
+ *    `needsTrustConfirm: true` so the UI asks for explicit confirmation before pinning/applying.
+ */
+export async function loadAppConfigFromDrive(): Promise<LoadedDriveConfigResult | null> {
+  const pinned = getPinnedConfigMeta();
+  if (pinned) {
+    try {
+      const meta = await fetchWorkspaceApi<DriveFileMeta>(
+        `${DRIVE_API}/files/${encodeURIComponent(pinned.fileId)}?fields=id,name,trashed,owners(emailAddress,me)`
+      );
+      if (!meta.trashed && meta.name === CONFIG_FILE_NAME) {
+        const blob = await downloadDriveFileBlob(meta.id);
+        const parsed = normalizeLoadedConfig(JSON.parse(await blob.text()) as DocPilotConfig);
+        const isOwnFile = Boolean(meta.owners?.some((o) => o.me));
+        const ownerEmail = meta.owners?.[0]?.emailAddress || pinned.ownerEmail;
+        return {
+          config: parsed,
+          fileId: meta.id,
+          ownerEmail,
+          isOwnFile,
+          needsTrustConfirm: false,
+        };
+      }
+      clearPinnedConfigPin();
+    } catch {
+      clearPinnedConfigPin();
+    }
+  }
+
+  const q = encodeURIComponent(`name = '${escapeDriveQuery(CONFIG_FILE_NAME)}' and trashed = false`);
+  const data = await fetchWorkspaceApi<{ files?: DriveFileMeta[] }>(
+    `${DRIVE_API}/files?q=${q}&fields=files(id,name,owners(emailAddress,me),modifiedTime)&orderBy=modifiedTime desc&pageSize=10`
   );
-  const file = data.files?.[0];
-  if (!file) return null;
-  const blob = await downloadDriveFileBlob(file.id);
-  const text = await blob.text();
-  return JSON.parse(text) as DocPilotConfig;
+  const files = data.files || [];
+  if (files.length === 0) return null;
+
+  const ownFile = files.find((f) => f.owners?.some((o) => o.me));
+  const chosen = ownFile || files[0];
+  const isOwnFile = Boolean(ownFile);
+  const ownerEmail = chosen.owners?.[0]?.emailAddress || (isOwnFile ? 'Eigenes Konto' : 'Geteiltes Konto');
+
+  const blob = await downloadDriveFileBlob(chosen.id);
+  const parsed = normalizeLoadedConfig(JSON.parse(await blob.text()) as DocPilotConfig);
+
+  if (isOwnFile) {
+    pinVerifiedConfig(chosen.id, ownerEmail);
+  }
+
+  return {
+    config: parsed,
+    fileId: chosen.id,
+    ownerEmail,
+    isOwnFile,
+    needsTrustConfirm: !isOwnFile,
+  };
 }
 
 export async function checkDuplicateInFolder(
   filename: string,
   folderId: string
 ): Promise<Array<{ id: string; name: string; modifiedTime?: string }>> {
-  const escaped = filename.replace(/'/g, "\\'");
-  const q = encodeURIComponent(`'${folderId}' in parents and name = '${escaped}' and trashed = false`);
+  const escaped = escapeDriveQuery(filename);
+  const escapedFolder = escapeDriveQuery(folderId);
+  const q = encodeURIComponent(`'${escapedFolder}' in parents and name = '${escaped}' and trashed = false`);
   const data = await fetchWorkspaceApi<{ files?: Array<{ id: string; name: string; modifiedTime?: string }> }>(
     `${DRIVE_API}/files?q=${q}&fields=files(id,name,modifiedTime)&pageSize=5`
   );
@@ -120,9 +235,10 @@ export async function findFileInFolder(
   folderId: string,
   mimeType?: string
 ): Promise<{ id: string; name: string; webViewLink?: string } | null> {
-  const escaped = name.replace(/'/g, "\\'");
-  const mimeClause = mimeType ? ` and mimeType = '${mimeType}'` : '';
-  const q = encodeURIComponent(`'${folderId}' in parents and name = '${escaped}'${mimeClause} and trashed = false`);
+  const escaped = escapeDriveQuery(name);
+  const escapedFolder = escapeDriveQuery(folderId);
+  const mimeClause = mimeType ? ` and mimeType = '${escapeDriveQuery(mimeType)}'` : '';
+  const q = encodeURIComponent(`'${escapedFolder}' in parents and name = '${escaped}'${mimeClause} and trashed = false`);
   const data = await fetchWorkspaceApi<{ files?: Array<{ id: string; name: string; webViewLink?: string }> }>(
     `${DRIVE_API}/files?q=${q}&fields=files(id,name,webViewLink)&pageSize=1`
   );

@@ -93,11 +93,21 @@ export interface AnalysisResult {
   taxShortcut: boolean;
   kfzShortcutPath?: string;
   matchedRuleId?: string;
-  usedGemini?: boolean;
   reimbursedAmount?: number;
 }
 
-export type PkvProfileType = 'matze_100' | 'melzi_own' | 'kind_80_20_b80';
+export type PkvProfileType = 'pkv_100' | 'beihilfe_own' | 'kind_80_20_b80';
+
+/**
+ * Backward-compatible normalizer mapping legacy profile keys stored in existing
+ * Google Drive configs/sheets to generic public-repo profile identifiers.
+ */
+export function normalizeProfileType(raw: string | undefined): PkvProfileType {
+  if (raw === 'pkv_100' || raw === 'matze_100') return 'pkv_100';
+  if (raw === 'beihilfe_own' || raw === 'melzi_own') return 'beihilfe_own';
+  if (raw === 'kind_80_20_b80') return 'kind_80_20_b80';
+  return 'kind_80_20_b80';
+}
 
 export type TrackStatus =
   | 'offen'

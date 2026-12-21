@@ -16,9 +16,7 @@ import {
 } from 'lucide-react';
 import {
   classifyDocumentLocally,
-  enhanceWithOptionalGemini,
   extractQuickPdfText,
-  getOptionalGeminiKey,
   runOnDeviceOcr,
 } from '../services/documentAnalyzer';
 import { checkDuplicateInFolder, createDriveShortcut, uploadPdfToFolder } from '../services/driveService';
@@ -33,6 +31,7 @@ import type {
   PkvCase,
   ScanPage,
 } from '../types';
+import { normalizeProfileType } from '../types';
 import { FolderPickerModal } from './FolderPickerModal';
 import { GoogleAuthorizeButton } from './GoogleAuthorizeButton';
 
@@ -51,6 +50,8 @@ interface Props {
   pkvCases: PkvCase[];
   incomingDoc: IncomingDocument | null;
   onClearIncomingDoc: () => void;
+  incomingImages: ScanPage[] | null;
+  onClearIncomingImages: () => void;
   onRequestConfirm: (action: ConfirmActionState) => void;
   onCreateSubfolder: (parentPath: string, name: string) => Promise<void>;
   onSaveRule: (rule: LearningRule) => Promise<void>;
@@ -76,6 +77,8 @@ export function CaptureView({
   pkvCases,
   incomingDoc,
   onClearIncomingDoc,
+  incomingImages,
+  onClearIncomingImages,
   onRequestConfirm,
   onCreateSubfolder,
   onSaveRule,
@@ -128,6 +131,18 @@ export function CaptureView({
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [incomingDoc]);
+
+  // Route Android-shared images through pages -> buildMultiPagePdf() to strip EXIF metadata & emit real PDF
+  useEffect(() => {
+    if (!incomingImages || incomingImages.length === 0) return;
+    setErrorMsg(null);
+    setSavedBanner(null);
+    setReadyPdfBlob(null);
+    setAnalysis(null);
+    setPages(incomingImages);
+    setSourceLabel('Android Teilen (Bild → PDF, EXIF bereinigt)');
+    onClearIncomingImages();
+  }, [incomingImages, onClearIncomingImages]);
 
   const applyAnalysisToForm = (res: AnalysisResult) => {
     setAnalysis(res);
@@ -213,7 +228,7 @@ export function CaptureView({
 
     setPages([]);
     setReadyPdfBlob(first);
-    setSourceLabel(`PDF-Datei (${Math.max(1, Math.round(first.size / 1024))} KB)`);
+    setSourceLabel(`PDF-Datei (${Math.max(1, Math.round(first.size / 1024))}\u00A0KB)`);
     await runAnalysisForBlob(first, first.name, first.name);
   };
 
@@ -223,18 +238,13 @@ export function CaptureView({
     try {
       const text = await extractQuickPdfText(blob, textHint);
       setOcrProgress({ pct: 80, text: 'Bestimme passenden Ordner & Dateinamen...' });
-      let res = classifyDocumentLocally({
+      const res = classifyDocumentLocally({
         text,
         filenameHint: fname,
         config,
         rules,
         caseNumberHint: nextCaseNumber(pkvCases),
       });
-      const geminiKey = getOptionalGeminiKey();
-      if (geminiKey) {
-        setOcrProgress({ pct: 90, text: 'Verfeinere Vorschlag mit optionalem Gemini-Key...' });
-        res = await enhanceWithOptionalGemini(res, config, geminiKey);
-      }
       applyAnalysisToForm(res);
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : 'Analyse fehlgeschlagen.');
@@ -252,18 +262,13 @@ export function CaptureView({
       const pdfBlob = await buildMultiPagePdf(pages);
       setReadyPdfBlob(pdfBlob);
       const ocrText = await runOnDeviceOcr(pages, (pct, text) => setOcrProgress({ pct, text }));
-      let res = classifyDocumentLocally({
+      const res = classifyDocumentLocally({
         text: ocrText,
         filenameHint: pages[0]?.label || 'Scan',
         config,
         rules,
         caseNumberHint: nextCaseNumber(pkvCases),
       });
-      const geminiKey = getOptionalGeminiKey();
-      if (geminiKey) {
-        setOcrProgress({ pct: 96, text: 'Verfeinere Vorschlag mit optionalem Gemini-Key...' });
-        res = await enhanceWithOptionalGemini(res, config, geminiKey);
-      }
       applyAnalysisToForm(res);
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : 'OCR/PDF-Erzeugung fehlgeschlagen.');
@@ -295,7 +300,9 @@ export function CaptureView({
 
     const folderEntry = config.folders.find((f) => f.path === targetPath);
     if (!folderEntry || !folderEntry.id) {
-      setErrorMsg('Zielordner-ID nicht gefunden. Bitte verbinde Google Drive erneut, damit docpilot_config.json geladen wird.');
+      setErrorMsg(
+        'Zielordner-ID nicht gefunden. Bitte verbinde Google Drive erneut, damit docpilot_config.json geladen wird.'
+      );
       return;
     }
 
@@ -322,11 +329,13 @@ export function CaptureView({
     }
     const matchedPersonCfg =
       config.persons.find((p) => p.id === person) ||
-      config.persons.find((p) => p.profileType === 'kind_80_20_b80') ||
+      config.persons.find((p) => normalizeProfileType(p.profileType) === 'kind_80_20_b80') ||
       config.persons[0];
 
     if (createPkvEntry && matchedPersonCfg) {
-      details.push(`Legt einen offenen Erstattungsfall für ${matchedPersonCfg.label} im PKV-/Beihilfe-Cockpit & Google Sheet an.`);
+      details.push(
+        `Legt einen offenen Erstattungsfall für ${matchedPersonCfg.label} im PKV-/Beihilfe-Cockpit & Google Sheet an.`
+      );
     }
     if (linkBescheidCaseId) {
       details.push(`Verknüpft diesen Bescheid mit Fall ${linkBescheidCaseId} und aktualisiert Betrag & Status.`);
@@ -363,14 +372,15 @@ export function CaptureView({
         const amt = parseAmountInput();
 
         if (createPkvEntry && matchedPersonCfg) {
-          const isChild = matchedPersonCfg.profileType === 'kind_80_20_b80';
+          const pType = normalizeProfileType(matchedPersonCfg.profileType);
+          const isChild = pType === 'kind_80_20_b80';
           const num = nextCaseNumber(pkvCases);
           const year2 = docDate.slice(2, 4) || '26';
           const caseId = `G${year2}-${String(num).padStart(3, '0')}`;
           const newCase: PkvCase = {
             caseId,
             person: matchedPersonCfg.id,
-            profileType: matchedPersonCfg.profileType,
+            profileType: pType,
             provider: analysis.sender,
             description: 'Arztrechnung',
             invoiceDate: docDate,
@@ -378,13 +388,13 @@ export function CaptureView({
             totalAmount: amt,
             paid: false,
             paidDate: '',
-            beihilfeStatus: isChild || matchedPersonCfg.profileType === 'melzi_own' ? 'offen' : 'nicht_noetig',
+            beihilfeStatus: isChild || pType === 'beihilfe_own' ? 'offen' : 'nicht_noetig',
             beihilfeSubmittedDate: '',
             beihilfeReimbursedDate: '',
             beihilfeAmount: 0,
             beihilfeDocId: '',
             beihilfeDocName: '',
-            pkvStatus: isChild || matchedPersonCfg.profileType === 'matze_100' ? 'offen' : 'nicht_noetig',
+            pkvStatus: isChild || pType === 'pkv_100' ? 'offen' : 'nicht_noetig',
             pkvSubmittedDate: '',
             pkvReimbursedDate: '',
             pkvAmount: 0,
@@ -410,13 +420,14 @@ export function CaptureView({
           const existing = pkvCases.find((c) => c.caseId === linkBescheidCaseId);
           if (existing) {
             const updated: PkvCase = { ...existing, updatedAt: new Date().toISOString().slice(0, 10) };
+            const existingType = normalizeProfileType(existing.profileType);
             if (analysis.docKind === 'beihilfe_bescheid') {
               updated.beihilfeAmount = amt;
               updated.beihilfeReimbursedDate = docDate;
               updated.beihilfeDocId = uploaded.id;
               updated.beihilfeDocName = finalName;
               const expected80 = Number((existing.totalAmount * 0.8).toFixed(2));
-              if (existing.profileType === 'kind_80_20_b80' && amt < expected80 - 0.5) {
+              if (existingType === 'kind_80_20_b80' && amt < expected80 - 0.5) {
                 updated.beihilfeStatus = 'gekuerzt';
                 updated.b80Status = 'handlungsbedarf';
               } else {
@@ -478,7 +489,7 @@ export function CaptureView({
         <div>
           <h1 className="page-title">Dokument erfassen</h1>
           <p className="page-subtitle">
-            Briefe (1–N Seiten), Screenshots, PDFs oder E-Mails analysieren &amp; direkt ablegen.
+            Briefe (1–N Seiten), Screenshots, PDFs oder E-Mails lokal analysieren &amp; direkt ablegen.
           </p>
         </div>
         {inboxCount > 0 && (
@@ -534,7 +545,7 @@ export function CaptureView({
           <CheckCircle2 size={20} style={{ flexShrink: 0, marginTop: 1 }} />
           <div className="stack-sm" style={{ flex: 1, gap: 4 }}>
             <strong>Erfolgreich in Google Drive gespeichert!</strong>
-            <div className="mono text-xs" style={{ wordBreak: 'break-all' }}>
+            <div className="mono text-xs" style={{ overflowWrap: 'anywhere' }}>
               Dokumente/{savedBanner.path}/{savedBanner.filename}
             </div>
             {savedBanner.shortcuts.length > 0 && (
@@ -542,7 +553,7 @@ export function CaptureView({
                 + Shortcut(s) angelegt in: {savedBanner.shortcuts.join(', ')}
               </div>
             )}
-            <div className="row-wrap" style={{ marginTop: 6 }}>
+            <div className="action-bar" style={{ marginTop: 6 }}>
               {savedBanner.webViewLink && (
                 <a
                   href={savedBanner.webViewLink}
@@ -623,9 +634,9 @@ export function CaptureView({
               <Mail size={22} />
             </div>
             <div>
-              <div style={{ fontWeight: 700, fontSize: 15 }}>Gmail Smart-Inbox</div>
+              <div style={{ fontWeight: 700, fontSize: 15 }}>Smart-Inbox</div>
               <div className="text-xs text-muted" style={{ marginTop: 2 }}>
-                Neue Dokument-Mails &amp; Label „Ablage“
+                Outlook (.eml) &amp; optionales Gmail-Label
               </div>
             </div>
           </button>
@@ -634,11 +645,11 @@ export function CaptureView({
 
       {pages.length > 0 && !analysis && !analyzing && (
         <div className="card stack">
-          <div className="row-between">
-            <div>
+          <div className="row-between-wrap">
+            <div style={{ minWidth: 0, flex: '1 1 200px' }}>
               <h2 className="card-title">Gescannte Seiten ({pages.length})</h2>
               <p className="text-xs text-muted" style={{ margin: 0 }}>
-                Füge weitere Seiten desselben Briefs hinzu – sie werden zu genau einer PDF kombiniert.
+                Füge weitere Seiten hinzu – sie werden lokal zu genau einer PDF kombiniert (EXIF wird entfernt).
               </p>
             </div>
             <button type="button" className="btn btn-sm" onClick={resetCapture}>
@@ -668,11 +679,12 @@ export function CaptureView({
                   <span className="text-xs" style={{ fontWeight: 600 }}>
                     S. {idx + 1}
                   </span>
-                  <div className="row" style={{ gap: 4 }}>
+                  <div className="row" style={{ gap: 6 }}>
                     <button
                       type="button"
                       className="icon-btn"
                       title="90° drehen"
+                      aria-label={`Seite ${idx + 1} drehen`}
                       onClick={() =>
                         setPages((prev) =>
                           prev.map((item) =>
@@ -681,12 +693,13 @@ export function CaptureView({
                         )
                       }
                     >
-                      <RotateCw size={13} />
+                      <RotateCw size={15} />
                     </button>
                     <button
                       type="button"
                       className="icon-btn"
                       title="Filter wechseln"
+                      aria-label={`Seite ${idx + 1} Filter wechseln`}
                       onClick={() =>
                         setPages((prev) =>
                           prev.map((item) =>
@@ -705,15 +718,16 @@ export function CaptureView({
                         )
                       }
                     >
-                      <Sparkles size={13} />
+                      <Sparkles size={15} />
                     </button>
                     <button
                       type="button"
                       className="icon-btn"
                       title="Seite entfernen"
+                      aria-label={`Seite ${idx + 1} entfernen`}
                       onClick={() => setPages((prev) => prev.filter((item) => item.id !== p.id))}
                     >
-                      <Trash2 size={13} />
+                      <Trash2 size={15} />
                     </button>
                   </div>
                 </div>
@@ -721,19 +735,18 @@ export function CaptureView({
             ))}
           </div>
 
-          <div className="row-wrap">
+          <div className="action-bar">
             <button type="button" className="btn" onClick={() => cameraInputRef.current?.click()}>
               <FilePlus2 size={16} />
-              + Weitere Seite fotografieren
+              Weitere Seite fotografieren
             </button>
             <button type="button" className="btn" onClick={() => galleryInputRef.current?.click()}>
               <ImageIcon size={16} />
-              + Aus Galerie
+              Aus Galerie
             </button>
             <button
               type="button"
               className="btn btn-primary"
-              style={{ marginLeft: 'auto' }}
               onClick={() => void handleAnalyzePages()}
             >
               Als 1 PDF erstellen &amp; analysieren
@@ -746,7 +759,7 @@ export function CaptureView({
         <div className="card stack">
           <div className="row-between">
             <strong>Dokument wird lokal analysiert...</strong>
-            <span className="mono text-xs text-muted">{ocrProgress.pct}%</span>
+            <span className="mono text-xs text-muted">{ocrProgress.pct}&nbsp;%</span>
           </div>
           <div className="progress-track">
             <div
@@ -755,19 +768,19 @@ export function CaptureView({
             />
           </div>
           <div className="text-sm text-muted">
-            {ocrProgress.text || 'Texterkennung läuft direkt im Browser – deine Daten bleiben lokal.'}
+            {ocrProgress.text || 'Texterkennung läuft 100\u00A0% lokal im Browser – keine Fremdserver.'}
           </div>
         </div>
       )}
 
       {analysis && !analyzing && (
         <div className="card stack">
-          <div className="row-between">
+          <div className="row-between-wrap">
             <div className="row-wrap">
               <h2 className="card-title" style={{ margin: 0 }}>
                 Ablage-Vorschlag
               </h2>
-              <span className="pill success">{analysis.confidence}% sicher</span>
+              <span className="pill success">{analysis.confidence}&nbsp;% sicher</span>
               {sourceLabel && <span className="pill">{sourceLabel}</span>}
             </div>
             <button type="button" className="btn btn-sm" onClick={resetCapture}>
@@ -806,16 +819,20 @@ export function CaptureView({
               background: '#fbfdfb',
             }}
           >
-            <div className="row-between">
+            <div className="row-between-wrap">
               <span className="text-xs" style={{ fontWeight: 700, color: 'var(--primary)' }}>
                 ZIELORDNER IN DOKUMENTE/
               </span>
-              <button type="button" className="btn btn-sage btn-sm" onClick={() => setPickerOpen(true)}>
+              <button
+                type="button"
+                className="btn btn-sage btn-sm nowrap"
+                onClick={() => setPickerOpen(true)}
+              >
                 <FolderOpen size={14} />
                 Ordner ändern
               </button>
             </div>
-            <div className="mono" style={{ fontWeight: 700, fontSize: 14, wordBreak: 'break-all' }}>
+            <div className="mono" style={{ fontWeight: 700, fontSize: 14, overflowWrap: 'anywhere' }}>
               {targetPath}
             </div>
 
@@ -830,7 +847,7 @@ export function CaptureView({
                       key={alt}
                       type="button"
                       className="chip"
-                      style={{ padding: '4px 10px', fontSize: 12 }}
+                      style={{ fontSize: 12 }}
                       onClick={() => {
                         setTargetPath(alt);
                         if (alt !== analysis.suggestedPath) setRememberRule(true);
@@ -979,7 +996,7 @@ export function CaptureView({
                       .filter((c) => !c.archived)
                       .map((c) => (
                         <option key={c.caseId} value={c.caseId}>
-                          {c.caseId} · {c.person} · {c.provider} ({c.totalAmount.toFixed(2).replace('.', ',')} €)
+                          {c.caseId} · {c.person} · {c.provider} ({c.totalAmount.toFixed(2).replace('.', ',')}&nbsp;€)
                         </option>
                       ))}
                   </select>
@@ -1012,11 +1029,11 @@ export function CaptureView({
           <div className="divider" />
 
           {isConnected ? (
-            <div className="row-wrap">
+            <div className="action-bar">
               <button
                 type="button"
                 className="btn btn-primary"
-                style={{ flex: 1 }}
+                style={{ flex: '1 1 220px' }}
                 onClick={() => void handleSaveToDrive()}
               >
                 Bestätigen &amp; in Google Drive speichern
@@ -1039,7 +1056,7 @@ export function CaptureView({
                   Dein PDF &amp; der Ablagevorschlag sind fertig! Verbinde dich jetzt mit Google, um direkt in <strong>Dokumente/</strong> zu speichern – oder lade das PDF lokal herunter.
                 </div>
               </div>
-              <div className="row-wrap">
+              <div className="action-bar">
                 <GoogleAuthorizeButton onClick={onConnect} label="Mit Google verbinden & speichern" />
                 <button type="button" className="btn" onClick={handleDownloadPdfLocally}>
                   <Download size={16} />

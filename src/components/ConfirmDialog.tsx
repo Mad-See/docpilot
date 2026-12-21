@@ -32,8 +32,8 @@ export function ConfirmDialog({ action, onClose }: Props) {
         onClick={(e) => e.stopPropagation()}
       >
         <div className="row-between">
-          <div className="row">
-            <ShieldCheck size={20} color="#155E4B" />
+          <div className="row" style={{ minWidth: 0, flex: 1 }}>
+            <ShieldCheck size={20} color="#155E4B" style={{ flexShrink: 0 }} />
             <h2 id="confirm-dialog-title" className="card-title" style={{ margin: 0 }}>
               {action.title}
             </h2>
@@ -50,11 +50,14 @@ export function ConfirmDialog({ action, onClose }: Props) {
         </div>
 
         <div className="card-subtle stack-sm text-sm">
-          <div>
+          <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
             <strong>Aktion:</strong> {action.actionLabel}
           </div>
-          <div>
-            <strong>Ziel:</strong> <span className="mono">{action.targetDescription}</span>
+          <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
+            <strong>Ziel:</strong>{' '}
+            <span className="mono" style={{ overflowWrap: 'anywhere' }}>
+              {action.targetDescription}
+            </span>
           </div>
           <div>
             <strong>Betroffene Elemente:</strong> {action.itemCount}
@@ -62,14 +65,14 @@ export function ConfirmDialog({ action, onClose }: Props) {
         </div>
 
         {action.details.length > 0 && (
-          <ul style={{ margin: 0, paddingLeft: 18 }} className="stack-sm text-sm text-muted">
+          <ul style={{ margin: 0, paddingLeft: 18, overflowWrap: 'anywhere' }} className="stack-sm text-sm text-muted">
             {action.details.map((d, idx) => (
               <li key={idx}>{d}</li>
             ))}
           </ul>
         )}
 
-        <div className="row" style={{ justifyContent: 'flex-end', marginTop: 4 }}>
+        <div className="action-bar" style={{ justifyContent: 'flex-end', marginTop: 4 }}>
           <button type="button" className="btn" disabled={busy} onClick={onClose}>
             Abbrechen
           </button>

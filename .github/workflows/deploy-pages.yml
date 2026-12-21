@@ -24,18 +24,18 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Node
-        uses: actions/setup-node@v4
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
         with:
-          node-version: '22'
+          bun-version: '1.2.14'
 
-      - name: Install dependencies
-        run: npm install
+      - name: Install dependencies (frozen lockfile, no scripts)
+        run: bun install --frozen-lockfile --ignore-scripts
 
       - name: Build production PWA
         env:
           VITE_GOOGLE_CLIENT_ID: ${{ vars.VITE_GOOGLE_CLIENT_ID }}
-        run: npm run build
+        run: bun run build
 
       - name: Configure Pages
         uses: actions/configure-pages@v5

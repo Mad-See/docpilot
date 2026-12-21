@@ -1,5 +1,6 @@
 import { PKV_SHEET_TITLE } from '../data/driveFolders';
-import type { PkvCase, PkvProfileType, TrackStatus } from '../types';
+import type { PkvCase, TrackStatus } from '../types';
+import { normalizeProfileType } from '../types';
 import { findFileInFolder } from './driveService';
 import { fetchWorkspaceApi } from './googleAuth';
 
@@ -91,7 +92,7 @@ export async function ensurePkvSpreadsheet(
   const tabTitle = await getFirstSheetTitle(created.id);
   const range = `${escapeSheetTitle(tabTitle)}!A1:AK1`;
   await fetchWorkspaceApi(
-    `${SHEETS_API}/${encodeURIComponent(created.id)}/values/${encodeURIComponent(range)}?valueInputOption=USER_ENTERED`,
+    `${SHEETS_API}/${encodeURIComponent(created.id)}/values/${encodeURIComponent(range)}?valueInputOption=RAW`,
     {
       method: 'PUT',
       body: JSON.stringify({ values: [HEADERS] }),
@@ -104,8 +105,9 @@ export async function ensurePkvSpreadsheet(
   };
 }
 
-function parseNum(v: string | undefined): number {
-  if (!v) return 0;
+function parseNum(v: string | number | undefined): number {
+  if (v === undefined || v === null || v === '') return 0;
+  if (typeof v === 'number') return Number.isFinite(v) ? v : 0;
   const clean = String(v).replace(/\s/g, '').replace('€', '').replace(',', '.');
   const n = Number(clean);
   return Number.isFinite(n) ? n : 0;
@@ -120,42 +122,42 @@ export async function loadPkvCasesFromSheet(spreadsheetId: string): Promise<PkvC
 
   const rows = data.values || [];
   return rows
-    .filter((r) => r[0] && r[0].trim().length > 0)
+    .filter((r) => r[0] && String(r[0]).trim().length > 0)
     .map((r) => ({
-      caseId: r[0] || '',
-      person: r[1] || '',
-      profileType: (r[2] as PkvProfileType) || 'kind_80_20_b80',
-      provider: r[3] || '',
-      description: r[4] || '',
-      invoiceDate: r[5] || '',
-      dueDate: r[6] || '',
+      caseId: String(r[0] || ''),
+      person: String(r[1] || ''),
+      profileType: normalizeProfileType(r[2]),
+      provider: String(r[3] || ''),
+      description: String(r[4] || ''),
+      invoiceDate: String(r[5] || ''),
+      dueDate: String(r[6] || ''),
       totalAmount: parseNum(r[7]),
-      paid: r[8] === 'JA' || r[8] === 'true',
-      paidDate: r[9] || '',
+      paid: String(r[8]) === 'JA' || String(r[8]) === 'true',
+      paidDate: String(r[9] || ''),
       beihilfeStatus: (r[10] as TrackStatus) || 'offen',
-      beihilfeSubmittedDate: r[11] || '',
-      beihilfeReimbursedDate: r[12] || '',
+      beihilfeSubmittedDate: String(r[11] || ''),
+      beihilfeReimbursedDate: String(r[12] || ''),
       beihilfeAmount: parseNum(r[13]),
-      beihilfeDocId: r[15] || '',
-      beihilfeDocName: r[16] || '',
+      beihilfeDocId: String(r[15] || ''),
+      beihilfeDocName: String(r[16] || ''),
       pkvStatus: (r[17] as TrackStatus) || 'offen',
-      pkvSubmittedDate: r[18] || '',
-      pkvReimbursedDate: r[19] || '',
+      pkvSubmittedDate: String(r[18] || ''),
+      pkvReimbursedDate: String(r[19] || ''),
       pkvAmount: parseNum(r[20]),
-      pkvDocId: r[21] || '',
-      pkvDocName: r[22] || '',
+      pkvDocId: String(r[21] || ''),
+      pkvDocName: String(r[22] || ''),
       b80Status: (r[23] as TrackStatus) || 'nicht_noetig',
-      b80SubmittedDate: r[24] || '',
-      b80ReimbursedDate: r[25] || '',
+      b80SubmittedDate: String(r[24] || ''),
+      b80ReimbursedDate: String(r[25] || ''),
       b80Amount: parseNum(r[26]),
-      b80DocId: r[27] || '',
-      b80DocName: r[28] || '',
-      invoiceDriveFileId: r[31] || '',
-      invoiceFilename: r[32] || '',
-      invoiceFolderPath: r[33] || '',
-      archived: r[34] === 'JA' || r[34] === 'true',
-      notes: r[35] || '',
-      updatedAt: r[36] || '',
+      b80DocId: String(r[27] || ''),
+      b80DocName: String(r[28] || ''),
+      invoiceDriveFileId: String(r[31] || ''),
+      invoiceFilename: String(r[32] || ''),
+      invoiceFolderPath: String(r[33] || ''),
+      archived: String(r[34]) === 'JA' || String(r[34]) === 'true',
+      notes: String(r[35] || ''),
+      updatedAt: String(r[36] || ''),
     }));
 }
 
@@ -217,7 +219,7 @@ export async function savePkvCasesToSheet(spreadsheetId: string, cases: PkvCase[
 
   const writeRange = `${escapeSheetTitle(tabTitle)}!A1:AK${values.length}`;
   await fetchWorkspaceApi(
-    `${SHEETS_API}/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(writeRange)}?valueInputOption=USER_ENTERED`,
+    `${SHEETS_API}/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(writeRange)}?valueInputOption=RAW`,
     {
       method: 'PUT',
       body: JSON.stringify({ values }),

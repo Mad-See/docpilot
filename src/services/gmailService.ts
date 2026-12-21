@@ -49,7 +49,10 @@ function extractPlainText(part: GmailMessagePart | undefined): string {
   return '';
 }
 
-function collectAttachments(part: GmailMessagePart | undefined, list: Array<{ filename: string; mimeType: string; attachmentId: string; size: number }> = []) {
+function collectAttachments(
+  part: GmailMessagePart | undefined,
+  list: Array<{ filename: string; mimeType: string; attachmentId: string; size: number }> = []
+) {
   if (!part) return list;
   if (part.filename && part.body?.attachmentId) {
     list.push({
@@ -69,7 +72,6 @@ function collectAttachments(part: GmailMessagePart | undefined, list: Array<{ fi
  * Smart Inbox fetch: queries Gmail for recent PDFs/document emails OR mails with label "Ablage".
  */
 export async function fetchSmartInboxMails(daysBack = 14): Promise<InboxMailItem[]> {
-  // Resolve optional "Ablage" label ID
   let ablageLabelId = '';
   try {
     const labelsRes = await fetchWorkspaceApi<{ labels?: Array<{ id: string; name: string }> }>(
@@ -82,7 +84,7 @@ export async function fetchSmartInboxMails(daysBack = 14): Promise<InboxMailItem
   }
 
   const query = encodeURIComponent(
-    `(label:Ablage OR (newer_than:${daysBack}d (has:attachment filename:pdf OR subject:(Rechnung OR Bescheid OR Beihilfe OR Signal OR WEG OR Vertrag OR Steuer OR Kündigung)))) -category:promotions -category:social`
+    `(label:Ablage OR (newer_than:${daysBack}d (has:attachment filename:pdf OR subject:(Rechnung OR Bescheid OR Beihilfe OR Versicherung OR WEG OR Vertrag OR Steuer OR Kündigung)))) -category:promotions -category:social`
   );
   const listRes = await fetchWorkspaceApi<{ messages?: Array<{ id: string }> }>(
     `${GMAIL_API}/messages?q=${query}&maxResults=18`
@@ -165,9 +167,6 @@ export async function downloadGmailAttachment(
   return new Blob([bytes.buffer as ArrayBuffer], { type: mimeType || 'application/pdf' });
 }
 
-/**
- * Parses an exported .eml file (e.g., from Outlook or Apple Mail) directly in the browser.
- */
 export async function parseEmlFile(file: File): Promise<{
   from: string;
   subject: string;
@@ -185,11 +184,11 @@ export async function parseEmlFile(file: File): Promise<{
   };
 
   const rawDate = readHeader('Date');
-  const parsedDate = rawDate && !Number.isNaN(Date.parse(rawDate))
-    ? new Date(rawDate).toISOString().slice(0, 10)
-    : new Date().toISOString().slice(0, 10);
+  const parsedDate =
+    rawDate && !Number.isNaN(Date.parse(rawDate))
+      ? new Date(rawDate).toISOString().slice(0, 10)
+      : new Date().toISOString().slice(0, 10);
 
-  // Strip rough MIME boundaries / HTML tags for clean readable text
   const cleanBody = bodyPart
     .replace(/<style[\s\S]*?<\/style>/gi, '')
     .replace(/<script[\s\S]*?<\/script>/gi, '')

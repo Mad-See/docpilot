@@ -15,18 +15,24 @@ import { PkvCockpitView } from './components/PkvCockpitView';
 import { SettingsView } from './components/SettingsView';
 import { DEFAULT_CONFIG } from './data/driveFolders';
 import {
+  clearPinnedConfigPin,
   createSubfolderInDrive,
+  getPinnedConfigMeta,
   loadAppConfigFromDrive,
   loadLearningRulesFromDrive,
+  pinVerifiedConfig,
   saveLearningRulesToDrive,
+  type PinnedConfigMeta,
 } from './services/driveService';
 import { fetchSmartInboxMails } from './services/gmailService';
 import {
   clearAccessToken,
   getAccessToken,
   getConfiguredClientId,
+  hasGmailAccess,
   hasValidAccessToken,
   initGoogleAuth,
+  requestGmailAccess,
   revokeAccessToken,
 } from './services/googleAuth';
 import { buildEmailTextPdf } from './services/pdfBuilder';
@@ -41,11 +47,13 @@ import type {
   InboxMailItem,
   LearningRule,
   PkvCase,
+  ScanPage,
 } from './types';
 
 type TabKey = 'capture' | 'pkv' | 'inbox' | 'settings';
 
 const IGNORED_MAILS_KEY = 'docpilot_ignored_mail_ids';
+const SHARE_CACHE_NAME = 'docpilot-share-v1';
 
 function loadIgnoredMailIds(): string[] {
   try {
@@ -56,13 +64,26 @@ function loadIgnoredMailIds(): string[] {
   }
 }
 
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(new Error('Geteiltes Bild konnte nicht gelesen werden.'));
+    reader.readAsDataURL(blob);
+  });
+}
+
 export function App() {
   const [tab, setTab] = useState<TabKey>('capture');
   const [isConnected, setIsConnected] = useState(false);
+  const [gmailConnected, setGmailConnected] = useState(false);
   const [authBanner, setAuthBanner] = useState<string | null>(null);
 
   const [config, setConfig] = useState<DocPilotConfig>(DEFAULT_CONFIG);
   const [configLoadedFromDrive, setConfigLoadedFromDrive] = useState(false);
+  const [pinnedConfigMeta, setPinnedConfigMeta] = useState<PinnedConfigMeta | null>(() =>
+    getPinnedConfigMeta()
+  );
   const [rules, setRules] = useState<LearningRule[]>([]);
   const [pkvCases, setPkvCases] = useState<PkvCase[]>([]);
   const [sheetId, setSheetId] = useState<string | null>(null);
@@ -80,8 +101,24 @@ export function App() {
     textHint?: string;
     sourceLabel: string;
   } | null>(null);
+  const [incomingImages, setIncomingImages] = useState<ScanPage[] | null>(null);
 
   const [confirmAction, setConfirmAction] = useState<ConfirmActionState | null>(null);
+
+  const clearSensitiveState = useCallback(() => {
+    setIsConnected(false);
+    setGmailConnected(false);
+    setConfigLoadedFromDrive(false);
+    setConfig(DEFAULT_CONFIG);
+    setPkvCases([]);
+    setInboxItems([]);
+    setRules([]);
+    setSheetId(null);
+    setSheetUrl(null);
+    setIncomingDoc(null);
+    setIncomingImages(null);
+    setInboxError(null);
+  }, []);
 
   useEffect(() => {
     if ('serviceWorker' in navigator) {
@@ -92,20 +129,43 @@ export function App() {
     if (params.get('incoming-share') === '1' && 'caches' in window) {
       void (async () => {
         try {
-          const cache = await caches.open('docpilot-share-v1');
+          const cache = await caches.open(SHARE_CACHE_NAME);
           const manifestRes = await cache.match('./__shared_manifest');
           if (!manifestRes) return;
           const manifest = await manifestRes.json();
 
           if (manifest.files?.length > 0) {
-            const first = manifest.files[0];
-            const fileRes = await cache.match(first.key);
-            if (fileRes) {
+            const imagePages: ScanPage[] = [];
+            let firstNonImage: { blob: Blob; name: string } | null = null;
+
+            for (let i = 0; i < manifest.files.length; i++) {
+              const entry = manifest.files[i];
+              const fileRes = await cache.match(entry.key);
+              if (!fileRes) continue;
               const blob = await fileRes.blob();
+              const mime = entry.type || blob.type || '';
+              if (mime.startsWith('image/')) {
+                const dataUrl = await blobToDataUrl(blob);
+                imagePages.push({
+                  id: `shared_${Date.now()}_${i}`,
+                  dataUrl,
+                  rotation: 0,
+                  filter: 'original',
+                  label: entry.name || `Geteiltes Bild ${i + 1}`,
+                });
+              } else if (!firstNonImage) {
+                firstNonImage = { blob, name: entry.name || 'Geteiltes_Dokument.pdf' };
+              }
+            }
+
+            if (imagePages.length > 0) {
+              setIncomingImages(imagePages);
+              setTab('capture');
+            } else if (firstNonImage) {
               setIncomingDoc({
-                blob,
-                filename: first.name || 'Geteiltes_Dokument.pdf',
-                textHint: `${manifest.title || ''}\n${manifest.text || ''}\n${first.name || ''}`,
+                blob: firstNonImage.blob,
+                filename: firstNonImage.name,
+                textHint: `${manifest.title || ''}\n${manifest.text || ''}\n${firstNonImage.name}`,
                 sourceLabel: 'Android Teilen → DocPilot',
               });
               setTab('capture');
@@ -125,12 +185,16 @@ export function App() {
             });
             setTab('capture');
           }
-          await caches.delete('docpilot-share-v1');
-          window.history.replaceState({}, '', './');
         } catch {
           // ignore
+        } finally {
+          await caches.delete(SHARE_CACHE_NAME).catch(() => {});
+          window.history.replaceState({}, '', './');
         }
       })();
+    } else if ('caches' in window) {
+      // Proactively purge any unencrypted files left behind by interrupted shares
+      void caches.delete(SHARE_CACHE_NAME).catch(() => {});
     }
   }, []);
 
@@ -144,16 +208,19 @@ export function App() {
     return () => window.clearInterval(timer);
   }, []);
 
-  const handleApiError = useCallback((err: unknown) => {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (msg.includes('401') || msg.includes('Not authenticated')) {
-      clearAccessToken();
-      setIsConnected(false);
-      setAuthBanner('Deine Google-Sitzung ist abgelaufen. Bitte verbinde dich kurz neu.');
-    } else {
-      setAuthBanner(msg);
-    }
-  }, []);
+  const handleApiError = useCallback(
+    (err: unknown) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('401') || msg.includes('Not authenticated')) {
+        clearAccessToken();
+        clearSensitiveState();
+        setAuthBanner('Deine Google-Sitzung ist abgelaufen. Bitte verbinde dich kurz neu.');
+      } else {
+        setAuthBanner(msg);
+      }
+    },
+    [clearSensitiveState]
+  );
 
   const syncPkvSheet = useCallback(
     async (gesundheitId = config.gesundheitFolderId) => {
@@ -174,7 +241,23 @@ export function App() {
     [config.gesundheitFolderId, handleApiError]
   );
 
+  const applyVerifiedConfig = useCallback(
+    async (activeCfg: DocPilotConfig) => {
+      setConfig(activeCfg);
+      setConfigLoadedFromDrive(true);
+      if (activeCfg.rootFolderId) {
+        const loadedRules = await loadLearningRulesFromDrive(activeCfg.rootFolderId).catch(() => []);
+        setRules(loadedRules);
+      }
+      if (activeCfg.gesundheitFolderId) {
+        await syncPkvSheet(activeCfg.gesundheitFolderId);
+      }
+    },
+    [syncPkvSheet]
+  );
+
   const refreshGmailInbox = useCallback(async () => {
+    if (!hasGmailAccess()) return;
     setLoadingInbox(true);
     setInboxError(null);
     try {
@@ -201,36 +284,69 @@ export function App() {
     try {
       await getAccessToken({ interactive: true });
       setIsConnected(true);
+      setGmailConnected(hasGmailAccess());
 
-      // Load private docpilot_config.json from user's own Google Drive!
-      const driveConfig = await loadAppConfigFromDrive().catch(() => null);
-      const activeCfg = driveConfig || config;
-      if (driveConfig) {
-        setConfig(driveConfig);
-        setConfigLoadedFromDrive(true);
+      // Load private docpilot_config.json safely (pinned or owned-by-me, else prompt confirmation)
+      const driveResult = await loadAppConfigFromDrive().catch((err) => {
+        console.warn('Config load warning:', err);
+        return null;
+      });
+
+      if (driveResult) {
+        if (driveResult.needsTrustConfirm) {
+          setConfirmAction({
+            title: 'Geteilte Konfiguration vertrauen?',
+            actionLabel: 'Externe docpilot_config.json verankern & verwenden',
+            targetDescription: `Datei-ID: ${driveResult.fileId}`,
+            itemCount: 1,
+            details: [
+              `Eigentümer dieser Konfiguration: ${driveResult.ownerEmail}`,
+              'Bestätige nur, wenn diese Datei tatsächlich von deinem Partner/Familienkonto stammt.',
+              'Nach der Bestätigung wird die Datei-ID lokal gepinnt, damit keine fremde Datei deine Ablage umleiten kann.',
+            ],
+            onConfirm: async () => {
+              pinVerifiedConfig(driveResult.fileId, driveResult.ownerEmail);
+              setPinnedConfigMeta({ fileId: driveResult.fileId, ownerEmail: driveResult.ownerEmail });
+              await applyVerifiedConfig(driveResult.config);
+            },
+          });
+        } else {
+          setPinnedConfigMeta(getPinnedConfigMeta());
+          await applyVerifiedConfig(driveResult.config);
+        }
       }
-
-      if (activeCfg.rootFolderId) {
-        const loadedRules = await loadLearningRulesFromDrive(activeCfg.rootFolderId).catch(() => []);
-        setRules(loadedRules);
-      }
-
-      if (activeCfg.gesundheitFolderId) {
-        await syncPkvSheet(activeCfg.gesundheitFolderId);
-      }
-
-      void refreshGmailInbox();
+      // NOTE: Gmail is intentionally NOT queried at login (least-privilege incremental OAuth).
     } catch (err) {
       handleApiError(err);
     }
-  }, [config, handleApiError, refreshGmailInbox, syncPkvSheet]);
+  }, [applyVerifiedConfig, handleApiError]);
+
+  const handleConnectGmail = useCallback(async () => {
+    setInboxError(null);
+    try {
+      await requestGmailAccess();
+      setIsConnected(true);
+      setGmailConnected(true);
+      await refreshGmailInbox();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gmail-Berechtigung fehlgeschlagen.';
+      setInboxError(msg);
+      if (msg.includes('401')) handleApiError(err);
+    }
+  }, [handleApiError, refreshGmailInbox]);
 
   const handleDisconnect = () => {
     revokeAccessToken();
-    setIsConnected(false);
-    setConfigLoadedFromDrive(false);
-    setConfig(DEFAULT_CONFIG);
+    clearSensitiveState();
     setAuthBanner(null);
+  };
+
+  const handleResetConfigPin = () => {
+    clearPinnedConfigPin();
+    setPinnedConfigMeta(null);
+    setAuthBanner(
+      'Der Konfigurations-Pin wurde zurückgesetzt. Verbinde dich erneut mit Google, um docpilot_config.json neu zu prüfen.'
+    );
   };
 
   const handleCreateSubfolder = async (parentPath: string, name: string) => {
@@ -404,7 +520,7 @@ export function App() {
         {!isConnected && (
           <button
             type="button"
-            className="btn btn-sage btn-sm"
+            className="btn btn-sage btn-sm nowrap"
             onClick={() => void handleConnectGoogle()}
           >
             Verbinden
@@ -416,7 +532,7 @@ export function App() {
         {authBanner && (
           <div className="alert error" role="alert" style={{ marginBottom: 16 }}>
             <AlertCircle size={18} style={{ flexShrink: 0, marginTop: 1 }} />
-            <div className="row-between" style={{ flex: 1, flexWrap: 'wrap' }}>
+            <div className="row-between-wrap" style={{ flex: 1 }}>
               <span>{authBanner}</span>
               <button
                 type="button"
@@ -438,6 +554,8 @@ export function App() {
             pkvCases={pkvCases}
             incomingDoc={incomingDoc}
             onClearIncomingDoc={() => setIncomingDoc(null)}
+            incomingImages={incomingImages}
+            onClearIncomingImages={() => setIncomingImages(null)}
             onRequestConfirm={setConfirmAction}
             onCreateSubfolder={handleCreateSubfolder}
             onSaveRule={handleSaveRule}
@@ -464,7 +582,9 @@ export function App() {
         {tab === 'inbox' && (
           <InboxView
             isConnected={isConnected}
+            gmailConnected={gmailConnected}
             onConnect={() => void handleConnectGoogle()}
+            onConnectGmail={handleConnectGmail}
             items={visibleInboxItems}
             loading={loadingInbox}
             error={inboxError}
@@ -480,10 +600,13 @@ export function App() {
         {tab === 'settings' && (
           <SettingsView
             isConnected={isConnected}
+            gmailConnected={gmailConnected}
             onConnect={() => void handleConnectGoogle()}
             onDisconnect={handleDisconnect}
             config={config}
             configLoadedFromDrive={configLoadedFromDrive}
+            pinnedConfigMeta={pinnedConfigMeta}
+            onResetConfigPin={handleResetConfigPin}
             rules={rules}
             onAddRule={handleSaveRule}
             onDeleteRule={handleDeleteRule}

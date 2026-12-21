@@ -19,14 +19,14 @@ export const DEFAULT_CONFIG: DocPilotConfig = {
   kfzVersicherungPath: '05_Versicherungen/KFZ_Versicherungen',
   bescheidPaths: {
     beihilfe: '06_Gesundheit/05_Erstattungsbescheide/Beihilfe/2026',
-    pkv: '06_Gesundheit/05_Erstattungsbescheide/Signal_Iduna_PKV/2026',
-    b80: '06_Gesundheit/05_Erstattungsbescheide/Signal_Iduna_B80/2026',
+    pkv: '06_Gesundheit/05_Erstattungsbescheide/PKV/2026',
+    b80: '06_Gesundheit/05_Erstattungsbescheide/Zusatz_B80/2026',
   },
   persons: [
     {
       id: 'Person1',
       label: 'Person 1 (PKV)',
-      profileType: 'matze_100',
+      profileType: 'pkv_100',
       aliases: ['person1'],
       openPath: '06_Gesundheit/01_Person1/Rechnungen_Offen',
       openId: '',
@@ -36,7 +36,7 @@ export const DEFAULT_CONFIG: DocPilotConfig = {
     {
       id: 'Person2',
       label: 'Person 2 (Beihilfe)',
-      profileType: 'melzi_own',
+      profileType: 'beihilfe_own',
       aliases: ['person2'],
       openPath: '06_Gesundheit/02_Person2/Rechnungen_Offen',
       openId: '',
@@ -110,13 +110,13 @@ export const DEFAULT_CONFIG: DocPilotConfig = {
       keywords: ['beihilfebescheid', 'beihilfe', 'lbv'],
     },
     {
-      path: '06_Gesundheit/05_Erstattungsbescheide/Signal_Iduna_PKV/2026',
+      path: '06_Gesundheit/05_Erstattungsbescheide/PKV/2026',
       id: '',
       description: 'PKV-Erstattungsbescheide',
       keywords: ['erstattungsbescheid', 'leistungsabrechnung', 'pkv'],
     },
     {
-      path: '06_Gesundheit/05_Erstattungsbescheide/Signal_Iduna_B80/2026',
+      path: '06_Gesundheit/05_Erstattungsbescheide/Zusatz_B80/2026',
       id: '',
       description: 'Zusatzversicherung / Beihilfeergänzungstarif B80',
       keywords: ['b80', 'beihilfeergänzung', 'ergänzungstarif'],

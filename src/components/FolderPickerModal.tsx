@@ -79,7 +79,7 @@ export function FolderPickerModal({
             type="text"
             className="input"
             style={{ paddingLeft: 36 }}
-            placeholder="Ordner suchen (z. B. Steuer, Gesundheit, Versicherung...)"
+            placeholder="Ordner suchen (Steuer, Gesundheit...)"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
@@ -105,7 +105,7 @@ export function FolderPickerModal({
                 onClose();
               }}
             >
-              <div className="mono text-sm" style={{ fontWeight: 600, wordBreak: 'break-all' }}>
+              <div className="mono text-sm" style={{ fontWeight: 600, overflowWrap: 'anywhere' }}>
                 {f.path}
               </div>
               <div className="text-xs text-muted" style={{ marginTop: 2 }}>
@@ -141,7 +141,7 @@ export function FolderPickerModal({
                     </option>
                   ))}
               </select>
-              <div className="row">
+              <div className="input-action-row">
                 <input
                   type="text"
                   className="input"

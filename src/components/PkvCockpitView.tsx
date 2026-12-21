@@ -12,6 +12,7 @@ import {
 import { downloadDriveFileBlob, moveFileBetweenFolders } from '../services/driveService';
 import { mergePdfs } from '../services/pdfBuilder';
 import type { ConfirmActionState, DocPilotConfig, PkvCase, TrackStatus } from '../types';
+import { normalizeProfileType } from '../types';
 import { GoogleAuthorizeButton } from './GoogleAuthorizeButton';
 
 interface Props {
@@ -27,7 +28,7 @@ interface Props {
 }
 
 function fmtEur(n: number): string {
-  return `${n.toFixed(2).replace('.', ',')} €`;
+  return `${n.toFixed(2).replace('.', ',')}\u00A0€`;
 }
 
 function todayIso(): string {
@@ -82,7 +83,9 @@ export function PkvCockpitView({
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
 
   const defaultChild =
-    config.persons.find((p) => p.profileType === 'kind_80_20_b80')?.id || config.persons[0]?.id || 'Kind1';
+    config.persons.find((p) => normalizeProfileType(p.profileType) === 'kind_80_20_b80')?.id ||
+    config.persons[0]?.id ||
+    'Kind1';
   const [newPerson, setNewPerson] = useState<string>(defaultChild);
   const [newProvider, setNewProvider] = useState('');
   const [newDesc, setNewDesc] = useState('');
@@ -128,18 +131,19 @@ export function PkvCockpitView({
     if (!newProvider.trim() || !Number.isFinite(amt) || amt <= 0) return;
 
     const pCfg = config.persons.find((p) => p.id === newPerson) || config.persons[0];
+    const pType = normalizeProfileType(pCfg.profileType);
     let maxNum = 0;
     for (const c of cases) {
       const m = c.caseId.match(/-(\d+)$/);
       if (m) maxNum = Math.max(maxNum, Number(m[1]));
     }
     const caseId = `G${newDate.slice(2, 4) || '26'}-${String(maxNum + 1).padStart(3, '0')}`;
-    const isChild = pCfg.profileType === 'kind_80_20_b80';
+    const isChild = pType === 'kind_80_20_b80';
 
     const item: PkvCase = {
       caseId,
       person: pCfg.id,
-      profileType: pCfg.profileType,
+      profileType: pType,
       provider: newProvider.trim(),
       description: newDesc.trim() || 'Arztrechnung',
       invoiceDate: newDate,
@@ -147,13 +151,13 @@ export function PkvCockpitView({
       totalAmount: Number(amt.toFixed(2)),
       paid: false,
       paidDate: '',
-      beihilfeStatus: isChild || pCfg.profileType === 'melzi_own' ? 'offen' : 'nicht_noetig',
+      beihilfeStatus: isChild || pType === 'beihilfe_own' ? 'offen' : 'nicht_noetig',
       beihilfeSubmittedDate: '',
       beihilfeReimbursedDate: '',
       beihilfeAmount: 0,
       beihilfeDocId: '',
       beihilfeDocName: '',
-      pkvStatus: isChild || pCfg.profileType === 'matze_100' ? 'offen' : 'nicht_noetig',
+      pkvStatus: isChild || pType === 'pkv_100' ? 'offen' : 'nicht_noetig',
       pkvSubmittedDate: '',
       pkvReimbursedDate: '',
       pkvAmount: 0,
@@ -183,9 +187,10 @@ export function PkvCockpitView({
 
   const handleUpdateField = async (c: PkvCase, patch: Partial<PkvCase>) => {
     const next: PkvCase = { ...c, ...patch, updatedAt: todayIso() };
+    const pType = normalizeProfileType(next.profileType);
 
     if (
-      next.profileType === 'kind_80_20_b80' &&
+      pType === 'kind_80_20_b80' &&
       (next.beihilfeStatus === 'erstattet' || next.beihilfeStatus === 'gekuerzt')
     ) {
       const expected80 = Number((next.totalAmount * 0.8).toFixed(2));
@@ -281,6 +286,7 @@ export function PkvCockpitView({
 
   if (selectedCase) {
     const c = selectedCase;
+    const pType = normalizeProfileType(c.profileType);
     const pCfg = config.persons.find((p) => p.id === c.person);
     const reimbursed = Number((c.beihilfeAmount + c.pkvAmount + c.b80Amount).toFixed(2));
     const openDiff = Number(Math.max(0, c.totalAmount - reimbursed).toFixed(2));
@@ -289,20 +295,20 @@ export function PkvCockpitView({
     const pkvPct = c.totalAmount > 0 ? Number(((c.pkvAmount / c.totalAmount) * 100).toFixed(1)) : 0;
     const b80Pct = c.totalAmount > 0 ? Number(((c.b80Amount / c.totalAmount) * 100).toFixed(1)) : 0;
     const expectedBh = Number((c.totalAmount * 0.8).toFixed(2));
-    const expectedPkv = Number((c.totalAmount * (c.profileType === 'kind_80_20_b80' ? 0.2 : 1.0)).toFixed(2));
+    const expectedPkv = Number((c.totalAmount * (pType === 'kind_80_20_b80' ? 0.2 : 1.0)).toFixed(2));
     const bhGap = Number(Math.max(0, expectedBh - c.beihilfeAmount).toFixed(2));
 
     return (
       <div className="stack">
-        <div className="row-between">
-          <button type="button" className="btn btn-sm" onClick={() => setSelectedId(null)}>
+        <div className="row-between-wrap">
+          <button type="button" className="btn btn-sm nowrap" onClick={() => setSelectedId(null)}>
             ← Alle Erstattungen
           </button>
           <span className="pill primary">
-            {c.profileType === 'kind_80_20_b80'
-              ? 'Kind: 80 % Beihilfe · 20 % PKV · B80'
-              : c.profileType === 'matze_100'
-                ? '100 % PKV'
+            {pType === 'kind_80_20_b80'
+              ? 'Kind: 80\u00A0% Beihilfe · 20\u00A0% PKV · B80'
+              : pType === 'pkv_100'
+                ? '100\u00A0% PKV'
                 : 'Eigene Einreichung'}
           </span>
         </div>
@@ -315,21 +321,21 @@ export function PkvCockpitView({
         )}
 
         <div className="card stack">
-          <div className="row-between" style={{ alignItems: 'flex-start' }}>
-            <div>
-              <div className="row" style={{ gap: 8 }}>
+          <div className="row-between-wrap" style={{ alignItems: 'flex-start' }}>
+            <div style={{ minWidth: 0, flex: '1 1 180px' }}>
+              <div className="row-wrap">
                 <span className="pill primary">{pCfg?.label || c.person}</span>
                 <span className="mono text-xs text-muted">{c.caseId}</span>
                 {c.archived && <span className="pill success">Archiviert</span>}
               </div>
-              <h1 className="page-title" style={{ fontSize: 20, marginTop: 6 }}>
+              <h1 className="page-title" style={{ fontSize: 20, marginTop: 6, overflowWrap: 'anywhere' }}>
                 {c.provider}
               </h1>
               <div className="text-sm text-muted">
                 {c.description} · Datum: {c.invoiceDate}
               </div>
             </div>
-            <div style={{ textAlign: 'right' }}>
+            <div style={{ textAlign: 'right', whiteSpace: 'nowrap', flexShrink: 0 }}>
               <div style={{ fontSize: 22, fontWeight: 700, fontVariantNumeric: 'tabular-nums' }}>
                 {fmtEur(c.totalAmount)}
               </div>
@@ -340,12 +346,12 @@ export function PkvCockpitView({
           </div>
 
           <div className="stack-sm" style={{ gap: 6 }}>
-            <div className="row-between text-xs">
+            <div className="row-between-wrap text-xs">
               <span>
-                Erstattet gesamt: <strong>{fmtEur(reimbursed)} ({pctTotal} %)</strong>
+                Erstattet gesamt: <strong>{fmtEur(reimbursed)} ({pctTotal}&nbsp;%)</strong>
               </span>
               <span className="text-muted">
-                BH {bhPct}% · PKV {pkvPct}%{c.profileType === 'kind_80_20_b80' ? ` · B80 ${b80Pct}%` : ''}
+                BH {bhPct}&nbsp;% · PKV {pkvPct}&nbsp;%{pType === 'kind_80_20_b80' ? ` · B80 ${b80Pct}\u00A0%` : ''}
               </span>
             </div>
             <div className="progress-track">
@@ -357,13 +363,13 @@ export function PkvCockpitView({
         </div>
 
         <div className="track-row stack-sm">
-          <div className="row-between">
+          <div className="track-header">
             <strong>0. Zahlung an Arzt / Praxis</strong>
             <span className={c.paid ? 'pill success' : 'pill danger'}>
               {c.paid ? `Bezahlt (${c.paidDate})` : `Offen (Frist ${c.dueDate || '–'})`}
             </span>
           </div>
-          <div className="row-wrap">
+          <div className="action-bar">
             {!c.paid ? (
               <button
                 type="button"
@@ -386,15 +392,15 @@ export function PkvCockpitView({
 
         {c.beihilfeStatus !== 'nicht_noetig' && (
           <div className="track-row stack-sm">
-            <div className="row-between">
+            <div className="track-header">
               <strong>
-                1. Beihilfe ({c.profileType === 'kind_80_20_b80' ? `Soll 80 % = ${fmtEur(expectedBh)}` : 'Eigene Einreichung'})
+                1. Beihilfe ({pType === 'kind_80_20_b80' ? `Soll 80\u00A0% = ${fmtEur(expectedBh)}` : 'Eigene Einreichung'})
               </strong>
               <span className={trackPillClass(c.beihilfeStatus)}>
                 {c.beihilfeStatus === 'gekuerzt'
-                  ? `Gekürzt: ${fmtEur(c.beihilfeAmount)} (${bhPct} %)`
+                  ? `Gekürzt: ${fmtEur(c.beihilfeAmount)} (${bhPct}\u00A0%)`
                   : c.beihilfeStatus === 'erstattet'
-                    ? `Erstattet: ${fmtEur(c.beihilfeAmount)} (${bhPct} %)`
+                    ? `Erstattet: ${fmtEur(c.beihilfeAmount)} (${bhPct}\u00A0%)`
                     : c.beihilfeStatus === 'eingereicht'
                       ? `Eingereicht (${c.beihilfeSubmittedDate})`
                       : 'Noch nicht eingereicht'}
@@ -436,7 +442,7 @@ export function PkvCockpitView({
               </div>
             </div>
 
-            <div className="row-wrap">
+            <div className="action-bar">
               {c.beihilfeStatus === 'offen' && (
                 <button
                   type="button"
@@ -451,7 +457,7 @@ export function PkvCockpitView({
                   Heute bei Beihilfe eingereicht
                 </button>
               )}
-              {c.profileType === 'kind_80_20_b80' && c.beihilfeStatus !== 'erstattet' && (
+              {pType === 'kind_80_20_b80' && c.beihilfeStatus !== 'erstattet' && (
                 <button
                   type="button"
                   className="btn btn-sm"
@@ -463,10 +469,10 @@ export function PkvCockpitView({
                     })
                   }
                 >
-                  Volle 80 % ({fmtEur(expectedBh)}) erhalten
+                  Volle 80&nbsp;% ({fmtEur(expectedBh)}) erhalten
                 </button>
               )}
-              {c.profileType === 'kind_80_20_b80' && (
+              {pType === 'kind_80_20_b80' && (
                 <button
                   type="button"
                   className="btn btn-sm"
@@ -479,7 +485,7 @@ export function PkvCockpitView({
                     })
                   }
                 >
-                  Beihilfe abgelehnt (0 € → B80 aktivieren)
+                  Beihilfe abgelehnt (0&nbsp;€ → B80 aktivieren)
                 </button>
               )}
             </div>
@@ -488,13 +494,13 @@ export function PkvCockpitView({
 
         {c.pkvStatus !== 'nicht_noetig' && (
           <div className="track-row stack-sm">
-            <div className="row-between">
+            <div className="track-header">
               <strong>
-                2. PKV Basis (Soll {c.profileType === 'kind_80_20_b80' ? '20 %' : '100 %'} = {fmtEur(expectedPkv)})
+                2. PKV Basis (Soll {pType === 'kind_80_20_b80' ? '20\u00A0%' : '100\u00A0%'} = {fmtEur(expectedPkv)})
               </strong>
               <span className={trackPillClass(c.pkvStatus)}>
                 {c.pkvStatus === 'erstattet'
-                  ? `Erstattet: ${fmtEur(c.pkvAmount)} (${pkvPct} %)`
+                  ? `Erstattet: ${fmtEur(c.pkvAmount)} (${pkvPct}\u00A0%)`
                   : c.pkvStatus === 'eingereicht'
                     ? `Eingereicht (${c.pkvSubmittedDate})`
                     : 'Noch nicht eingereicht'}
@@ -536,7 +542,7 @@ export function PkvCockpitView({
               </div>
             </div>
 
-            <div className="row-wrap">
+            <div className="action-bar">
               {c.pkvStatus === 'offen' && (
                 <button
                   type="button"
@@ -570,9 +576,9 @@ export function PkvCockpitView({
           </div>
         )}
 
-        {c.profileType === 'kind_80_20_b80' && (
+        {pType === 'kind_80_20_b80' && (
           <div className={`track-row stack-sm${c.b80Status === 'handlungsbedarf' ? ' highlight-warn' : ''}`}>
-            <div className="row-between">
+            <div className="track-header">
               <strong>3. Zusatzversicherung B80 (Beihilfeergänzung)</strong>
               <span className={trackPillClass(c.b80Status)}>
                 {c.b80Status === 'handlungsbedarf'
@@ -580,14 +586,14 @@ export function PkvCockpitView({
                   : c.b80Status === 'eingereicht'
                     ? `Eingereicht (${c.b80SubmittedDate})`
                     : c.b80Status === 'erstattet'
-                      ? `Erstattet: ${fmtEur(c.b80Amount)} (${b80Pct} %)`
+                      ? `Erstattet: ${fmtEur(c.b80Amount)} (${b80Pct}\u00A0%)`
                       : 'Aktuell nicht nötig'}
               </span>
             </div>
 
             {c.b80Status === 'handlungsbedarf' && (
               <div className="text-sm" style={{ color: 'var(--warning)', fontWeight: 500 }}>
-                Die Beihilfe hat nur {fmtEur(c.beihilfeAmount)} ({bhPct} %) statt 80 % ({fmtEur(expectedBh)}) erstattet. Die Differenz von <strong>{fmtEur(bhGap)}</strong> kann jetzt mit dem Beihilfebescheid bei B80 nachgereicht werden.
+                Die Beihilfe hat nur {fmtEur(c.beihilfeAmount)} ({bhPct}&nbsp;%) statt 80&nbsp;% ({fmtEur(expectedBh)}) erstattet. Die Differenz von <strong>{fmtEur(bhGap)}</strong> kann jetzt mit dem Beihilfebescheid bei B80 nachgereicht werden.
               </div>
             )}
 
@@ -626,7 +632,7 @@ export function PkvCockpitView({
               </div>
             </div>
 
-            <div className="row-wrap">
+            <div className="action-bar">
               <button
                 type="button"
                 className="btn btn-primary btn-sm"
@@ -653,12 +659,16 @@ export function PkvCockpitView({
         )}
 
         {!c.archived && (
-          <div className="card row-between">
-            <div className="text-sm text-muted">
+          <div className="card responsive-card-row">
+            <div className="text-sm text-muted grow-text">
               Alle Spuren geklärt? Verschiebt die PDF automatisch nach{' '}
               <span className="mono">{pCfg?.archivePath || 'Rechnungen_Archiv'}</span>.
             </div>
-            <button type="button" className="btn btn-primary" onClick={() => handleArchiveCase(c)}>
+            <button
+              type="button"
+              className="btn btn-primary mobile-full-btn"
+              onClick={() => handleArchiveCase(c)}
+            >
               <Archive size={16} />
               Fall abschließen
             </button>
@@ -674,7 +684,7 @@ export function PkvCockpitView({
         <div>
           <h1 className="page-title">PKV &amp; Beihilfe</h1>
           <p className="page-subtitle">
-            Alle Rechnungen &amp; Erstattungen (100 % PKV, Beihilfe &amp; Kinder 80 / 20 / B80) im Blick.
+            Alle Rechnungen &amp; Erstattungen (100&nbsp;% PKV, Beihilfe &amp; Kinder 80/20/B80) im Blick.
           </p>
         </div>
         <div className="row-wrap">
@@ -701,8 +711,8 @@ export function PkvCockpitView({
       </div>
 
       {!isConnected && (
-        <div className="card row-between" style={{ flexWrap: 'wrap', gap: 12 }}>
-          <div className="text-sm">
+        <div className="card responsive-card-row">
+          <div className="text-sm grow-text">
             <strong>Mit Google verbinden</strong>, damit dein Status automatisch im gemeinsamen Google Sheet (<span className="mono">06_Gesundheit/00_PKV_Beihilfe_Uebersicht</span>) auf allen Geräten synchronisiert wird.
           </div>
           <GoogleAuthorizeButton onClick={onConnect} label="Google Sheet verbinden" />
@@ -800,7 +810,7 @@ export function PkvCockpitView({
               onChange={(e) => setNewDesc(e.target.value)}
             />
           </div>
-          <div className="row" style={{ justifyContent: 'flex-end' }}>
+          <div className="action-bar" style={{ justifyContent: 'flex-end' }}>
             <button type="button" className="btn btn-sm" onClick={() => setShowNewForm(false)}>
               Abbrechen
             </button>
@@ -812,7 +822,7 @@ export function PkvCockpitView({
       )}
 
       <div className="stack-sm">
-        <div className="row" style={{ overflowX: 'auto', paddingBottom: 2 }}>
+        <div className="row-wrap">
           <button
             type="button"
             className={`chip${personFilter === 'Alle' ? ' active' : ''}`}
@@ -831,7 +841,7 @@ export function PkvCockpitView({
             </button>
           ))}
         </div>
-        <div className="row" style={{ overflowX: 'auto', paddingBottom: 2 }}>
+        <div className="row-wrap">
           {(
             [
               ['Alle', 'Alle'],
@@ -863,6 +873,7 @@ export function PkvCockpitView({
       ) : (
         <div className="stack-sm">
           {filteredCases.map((c) => {
+            const pType = normalizeProfileType(c.profileType);
             const reimb = c.beihilfeAmount + c.pkvAmount + c.b80Amount;
             const waitDays = Math.max(
               c.beihilfeStatus === 'eingereicht' ? daysSince(c.beihilfeSubmittedDate) : 0,
@@ -876,17 +887,17 @@ export function PkvCockpitView({
                 style={{ cursor: 'pointer' }}
                 onClick={() => setSelectedId(c.caseId)}
               >
-                <div className="row-between" style={{ alignItems: 'flex-start' }}>
-                  <div style={{ minWidth: 0 }}>
+                <div className="row-between-wrap" style={{ alignItems: 'flex-start' }}>
+                  <div style={{ minWidth: 0, flex: '1 1 180px' }}>
                     <div className="row-wrap">
                       <span className="pill primary">{c.person}</span>
-                      <strong className="truncate">{c.provider}</strong>
+                      <strong style={{ overflowWrap: 'anywhere' }}>{c.provider}</strong>
                     </div>
                     <div className="text-xs text-muted" style={{ marginTop: 3 }}>
                       {c.invoiceDate} · <span className="mono">{c.caseId}</span> · {c.description}
                     </div>
                   </div>
-                  <div style={{ textAlign: 'right', flexShrink: 0 }}>
+                  <div style={{ textAlign: 'right', whiteSpace: 'nowrap', flexShrink: 0 }}>
                     <div style={{ fontWeight: 700, fontVariantNumeric: 'tabular-nums' }}>
                       {fmtEur(c.totalAmount)}
                     </div>
@@ -898,15 +909,15 @@ export function PkvCockpitView({
 
                 {c.b80Status === 'handlungsbedarf' && (
                   <div className="row text-xs" style={{ color: 'var(--warning)', fontWeight: 700 }}>
-                    <AlertTriangle size={14} />
-                    Beihilfe gekürzt → B80-Zusatzversicherung nachreichen!
+                    <AlertTriangle size={14} style={{ flexShrink: 0 }} />
+                    <span>Beihilfe gekürzt → B80-Zusatzversicherung nachreichen!</span>
                   </div>
                 )}
 
                 {waitDays >= 30 && !c.archived && (
                   <div className="row text-xs" style={{ color: 'var(--danger)', fontWeight: 700 }}>
-                    <AlertTriangle size={14} />
-                    Seit {waitDays} Tagen ohne Rückmeldung!
+                    <AlertTriangle size={14} style={{ flexShrink: 0 }} />
+                    <span>Seit {waitDays} Tagen ohne Rückmeldung!</span>
                   </div>
                 )}
 
@@ -920,7 +931,7 @@ export function PkvCockpitView({
                   {c.pkvStatus !== 'nicht_noetig' && (
                     <span className={trackPillClass(c.pkvStatus)}>PKV: {c.pkvStatus}</span>
                   )}
-                  {c.profileType === 'kind_80_20_b80' && c.b80Status !== 'nicht_noetig' && (
+                  {pType === 'kind_80_20_b80' && c.b80Status !== 'nicht_noetig' && (
                     <span className={trackPillClass(c.b80Status)}>
                       B80: {c.b80Status === 'handlungsbedarf' ? 'Fällig!' : c.b80Status}
                     </span>

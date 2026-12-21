@@ -7,19 +7,15 @@ import type {
   PersonId,
   ScanPage,
 } from '../types';
+import { normalizeProfileType } from '../types';
 
-const GEMINI_KEY_STORAGE = 'docpilot_optional_gemini_key';
-
-export function getOptionalGeminiKey(): string {
-  if (typeof window === 'undefined') return '';
-  return window.localStorage.getItem(GEMINI_KEY_STORAGE) || '';
-}
-
-export function saveOptionalGeminiKey(key: string): void {
-  if (typeof window === 'undefined') return;
-  const clean = key.trim();
-  if (clean) window.localStorage.setItem(GEMINI_KEY_STORAGE, clean);
-  else window.localStorage.removeItem(GEMINI_KEY_STORAGE);
+// Proactively clear any legacy optional Gemini API key stored by earlier versions
+if (typeof window !== 'undefined') {
+  try {
+    window.localStorage.removeItem('docpilot_optional_gemini_key');
+  } catch {
+    // ignore storage errors
+  }
 }
 
 export async function runOnDeviceOcr(
@@ -29,7 +25,13 @@ export async function runOnDeviceOcr(
   if (pages.length === 0) return '';
   onProgress?.(10, 'Starte lokale Texterkennung (Deutsch)...');
 
+  const tesseractBase = new URL('./tesseract', window.location.href).href.replace(/\/$/, '');
+
   const worker = await createWorker('deu', 1, {
+    workerPath: `${tesseractBase}/worker.min.js`,
+    corePath: tesseractBase,
+    langPath: tesseractBase,
+    workerBlobURL: false,
     logger: (m) => {
       if (m.status === 'recognizing text' && typeof m.progress === 'number') {
         onProgress?.(20 + Math.round(m.progress * 70), 'Lese Text direkt auf deinem Gerät...');
@@ -109,10 +111,9 @@ function detectAmount(text: string): number | undefined {
 
 function detectPerson(text: string, config: DocPilotConfig): PersonId {
   const low = text.toLowerCase();
-  // Prefer children first if both parent & child names appear on a child's medical bill
   const ordered = [
-    ...config.persons.filter((p) => p.profileType === 'kind_80_20_b80'),
-    ...config.persons.filter((p) => p.profileType !== 'kind_80_20_b80'),
+    ...config.persons.filter((p) => normalizeProfileType(p.profileType) === 'kind_80_20_b80'),
+    ...config.persons.filter((p) => normalizeProfileType(p.profileType) !== 'kind_80_20_b80'),
   ];
   for (const p of ordered) {
     for (const alias of [p.id, ...p.aliases]) {
@@ -196,13 +197,13 @@ export function classifyDocumentLocally(params: {
     }
   }
 
-  // 2. Specialized PKV / Beihilfe / B80 / KFZ detection
+  // 2. Specialized PKV / Beihilfe / B80 / KFZ detection (generic, zero insurer names hardcoded)
   const isB80 = /\b(b80|beihilfeerg[äa]nzung|erg[äa]nzungstarif)\b/i.test(combined);
   const isBeihilfeBescheid =
     /(beihilfebescheid|lbv|landesamt f[üu]r besoldung|beihilfef[äa]hig|festsetzungsbescheid)/i.test(combined);
   const isPkvBescheid =
     /(erstattungsbescheid|leistungsabrechnung|kostenerstattung|abrechnungsbescheid)/i.test(combined) &&
-    /signal\s*iduna|pkv|erstattung/i.test(combined);
+    /(pkv|krankenversicherung|erstattung)/i.test(combined);
   const isArztRechnung =
     /(go[äa]|goz|pvs|privat[äa]rztlich|liquidation|arztrechnung|osteopathie|kinderarzt|zahnarzt|facharzt|praxis|behandlungsdatum|rezept)/i.test(
       combined
@@ -210,7 +211,7 @@ export function classifyDocumentLocally(params: {
     !isBeihilfeBescheid &&
     !isPkvBescheid;
   const isKfzVersicherung =
-    /(kfz-?versicherung|kraftfahrtversicherung|schadenfreiheitsklasse|vollkasko|teilkasko|wgv|evb)/i.test(combined);
+    /(kfz-?versicherung|kraftfahrtversicherung|schadenfreiheitsklasse|vollkasko|teilkasko|evb)/i.test(combined);
 
   let docKind: DocCategoryKind = 'allgemein';
   let suggestedPath = '00_Posteingang';
@@ -232,7 +233,7 @@ export function classifyDocumentLocally(params: {
     confidence = 96;
     reason = 'Erkannt: Beihilfebescheid (80 %). Kann direkt mit offenen Fällen verknüpft werden.';
     alternatives = config.persons
-      .filter((p) => p.profileType === 'kind_80_20_b80')
+      .filter((p) => normalizeProfileType(p.profileType) === 'kind_80_20_b80')
       .map((p) => p.openPath)
       .slice(0, 2);
   } else if (isPkvBescheid) {
@@ -245,15 +246,16 @@ export function classifyDocumentLocally(params: {
     docKind = 'arzt_rechnung';
     const matchedPerson =
       config.persons.find((p) => p.id === person) ||
-      config.persons.find((p) => p.profileType === 'kind_80_20_b80') ||
+      config.persons.find((p) => normalizeProfileType(p.profileType) === 'kind_80_20_b80') ||
       config.persons[0];
+    const matchedType = normalizeProfileType(matchedPerson?.profileType);
     suggestedPath = matchedPerson?.openPath || '00_Posteingang';
     confidence = 93;
     const modeLabel =
-      matchedPerson?.profileType === 'kind_80_20_b80'
-        ? '80 % Beihilfe + 20 % PKV + B80'
-        : matchedPerson?.profileType === 'matze_100'
-          ? '100 % PKV'
+      matchedType === 'kind_80_20_b80'
+        ? '80\u00A0% Beihilfe + 20\u00A0% PKV + B80'
+        : matchedType === 'pkv_100'
+          ? '100\u00A0% PKV'
           : 'Eigene Einreichung';
     reason = `Erkannt: Arztrechnung für ${matchedPerson?.label || person} (${modeLabel}) – wird als offener Fall angelegt.`;
     alternatives = config.persons
@@ -363,75 +365,4 @@ export function classifyDocumentLocally(params: {
         ? amount
         : undefined,
   };
-}
-
-export async function enhanceWithOptionalGemini(
-  localResult: AnalysisResult,
-  config: DocPilotConfig,
-  apiKey: string
-): Promise<AnalysisResult> {
-  if (!apiKey || !localResult.extractedText.trim()) return localResult;
-
-  const activeFolders = config.folders.filter((f) => !f.isArchive);
-  const folderList = activeFolders.map((f) => `- ${f.path}: ${f.description}`).join('\n');
-  const personIds = [...config.persons.map((p) => p.id), 'Familie'].join(' | ');
-  const prompt = `Du bist DocPilot, ein präziser deutscher Dokumenten-Assistent.
-Analysiere den Dokumenttext und gib NUR gültiges JSON zurück:
-{
-  "sender": "Kurzer Absendername ohne Leerzeichen",
-  "date": "YYYY-MM-DD",
-  "amount": 123.45 oder null,
-  "person": "${personIds}",
-  "docKind": "arzt_rechnung" | "beihilfe_bescheid" | "pkv_bescheid" | "b80_bescheid" | "kfz_versicherung" | "steuer_beleg" | "allgemein",
-  "suggestedPath": "Exakter Pfad aus der Liste unten",
-  "alternatives": ["Pfad2", "Pfad3"],
-  "confidence": 0-100,
-  "reason": "1 kurzer deutscher Satz zur Begründung",
-  "taxShortcut": true/false
-}
-
-Erlaubte Zielordner:
-${folderList}
-
-Dokumenttext:
-${localResult.extractedText.slice(0, 4000)}`;
-
-  try {
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: { responseMimeType: 'application/json', temperature: 0.1 },
-        }),
-      }
-    );
-    if (!res.ok) return localResult;
-    const data = await res.json();
-    const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-    if (!text) return localResult;
-    const parsed = JSON.parse(text);
-    const validPath = activeFolders.some((f) => f.path === parsed.suggestedPath)
-      ? parsed.suggestedPath
-      : localResult.suggestedPath;
-
-    return {
-      ...localResult,
-      sender: parsed.sender ? sanitizeSlug(parsed.sender) : localResult.sender,
-      date: /^\d{4}-\d{2}-\d{2}$/.test(parsed.date) ? parsed.date : localResult.date,
-      amount: typeof parsed.amount === 'number' ? parsed.amount : localResult.amount,
-      person: parsed.person || localResult.person,
-      docKind: parsed.docKind || localResult.docKind,
-      suggestedPath: validPath,
-      alternatives: Array.isArray(parsed.alternatives) ? parsed.alternatives.slice(0, 3) : localResult.alternatives,
-      confidence: typeof parsed.confidence === 'number' ? parsed.confidence : localResult.confidence,
-      reason: parsed.reason || localResult.reason,
-      taxShortcut: typeof parsed.taxShortcut === 'boolean' ? parsed.taxShortcut : localResult.taxShortcut,
-      usedGemini: true,
-    };
-  } catch {
-    return localResult;
-  }
 }
