@@ -1,5 +1,5 @@
 import { CONFIG_FILE_NAME, RULES_FILE_NAME } from '../data/driveFolders';
-import type { DocPilotConfig, LearningRule } from '../types';
+import type { DocPilotConfig, DriveInboxItem, LearningRule } from '../types';
 import { normalizeProfileType } from '../types';
 import { fetchWorkspaceApi } from './googleAuth';
 
@@ -228,6 +228,70 @@ export async function downloadDriveFileBlob(fileId: string): Promise<Blob> {
     { interactive: true, rawResponse: true }
   );
   return res.blob();
+}
+
+export async function exportGoogleDocAsText(fileId: string): Promise<string> {
+  const res = await fetchWorkspaceApi<Response>(
+    `${DRIVE_API}/files/${encodeURIComponent(fileId)}/export?mimeType=${encodeURIComponent('text/plain')}`,
+    { method: 'GET' },
+    { interactive: true, rawResponse: true }
+  );
+  return res.text();
+}
+
+export async function listFilesInFolder(folderId: string): Promise<DriveInboxItem[]> {
+  if (!folderId) return [];
+  const escapedFolder = escapeDriveQuery(folderId);
+  const q = encodeURIComponent(
+    `'${escapedFolder}' in parents and trashed = false and mimeType != 'application/vnd.google-apps.folder'`
+  );
+  const data = await fetchWorkspaceApi<{
+    files?: Array<{
+      id: string;
+      name: string;
+      mimeType?: string;
+      size?: string;
+      modifiedTime?: string;
+      webViewLink?: string;
+    }>;
+  }>(
+    `${DRIVE_API}/files?q=${q}&fields=files(id,name,mimeType,size,modifiedTime,webViewLink)&orderBy=modifiedTime desc&pageSize=50`
+  );
+  return (data.files || [])
+    .filter((f) => f.name !== CONFIG_FILE_NAME && f.name !== RULES_FILE_NAME)
+    .map((f) => ({
+      id: f.id,
+      name: f.name,
+      mimeType: f.mimeType || 'application/octet-stream',
+      sizeBytes: f.size ? Number(f.size) || 0 : 0,
+      modifiedTime: f.modifiedTime || '',
+      webViewLink: f.webViewLink,
+    }));
+}
+
+export async function moveAndRenameFileInDrive(
+  fileId: string,
+  newName: string,
+  removeParentId: string,
+  addParentId: string
+): Promise<UploadedDriveFile> {
+  const id = encodeURIComponent(fileId);
+  const url =
+    removeParentId === addParentId
+      ? `${DRIVE_API}/files/${id}?fields=id,name,webViewLink`
+      : `${DRIVE_API}/files/${id}?addParents=${encodeURIComponent(addParentId)}&removeParents=${encodeURIComponent(removeParentId)}&fields=id,name,webViewLink`;
+  return fetchWorkspaceApi<UploadedDriveFile>(url, {
+    method: 'PATCH',
+    body: JSON.stringify({ name: newName }),
+  });
+}
+
+export async function trashDriveFile(fileId: string): Promise<void> {
+  const id = encodeURIComponent(fileId);
+  await fetchWorkspaceApi(`${DRIVE_API}/files/${id}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ trashed: true }),
+  });
 }
 
 export async function findFileInFolder(

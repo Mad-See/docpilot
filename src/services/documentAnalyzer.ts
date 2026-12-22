@@ -70,6 +70,113 @@ export async function extractQuickPdfText(blob: Blob, fallbackHint = ''): Promis
   }
 }
 
+function isPdfMagicBytes(bytes: Uint8Array): boolean {
+  return (
+    bytes.length >= 5 &&
+    bytes[0] === 0x25 && // %
+    bytes[1] === 0x50 && // P
+    bytes[2] === 0x44 && // D
+    bytes[3] === 0x46 && // F
+    bytes[4] === 0x2d // -
+  );
+}
+
+function looksLikeUtf8Text(bytes: Uint8Array, mimeType: string): boolean {
+  if (mimeType.startsWith('text/')) return true;
+  if (bytes.length === 0 || bytes.length > 500_000) return false;
+  const sampleLen = Math.min(bytes.length, 2048);
+  for (let i = 0; i < sampleLen; i++) {
+    if (bytes[i] === 0) return false;
+  }
+  return true;
+}
+
+/**
+ * Reliable 100% local text extractor for PDFs, plain-text files (even if named .pdf),
+ * and scanned image-only PDFs (falls back to self-hosted Tesseract OCR on page 1).
+ */
+export async function extractDocumentText(
+  blob: Blob,
+  fallbackHint = '',
+  onProgress?: (pct: number, text: string) => void
+): Promise<string> {
+  const buf = await blob.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+
+  // Non-PDF files (e.g. text/plain saved as reservation-confirmation.pdf, .txt, .csv, etc.)
+  if (!isPdfMagicBytes(bytes)) {
+    if (looksLikeUtf8Text(bytes, blob.type || '')) {
+      const decoded = new TextDecoder('utf-8', { fatal: false }).decode(bytes).slice(0, 12_000).trim();
+      return `${fallbackHint}\n${decoded}`.trim();
+    }
+    return fallbackHint;
+  }
+
+  // Real PDF (%PDF-): extract via self-hosted pdfjs-dist worker (CSP 'self' compliant)
+  try {
+    onProgress?.(35, 'Lese PDF-Text lokal...');
+    const pdfjs = await import('pdfjs-dist');
+    if (typeof window !== 'undefined') {
+      pdfjs.GlobalWorkerOptions.workerSrc = new URL(
+        './pdfjs/pdf.worker.min.mjs',
+        window.location.href
+      ).href;
+    }
+
+    const loadingTask = pdfjs.getDocument({
+      data: bytes,
+      useWorkerFetch: false,
+      isEvalSupported: false,
+    });
+    const pdf = await loadingTask.promise;
+    const maxPages = Math.min(pdf.numPages, 4);
+    const chunks: string[] = [];
+
+    for (let p = 1; p <= maxPages; p++) {
+      onProgress?.(35 + Math.round((p / maxPages) * 35), `Lese PDF-Seite ${p} von ${maxPages}...`);
+      const page = await pdf.getPage(p);
+      const tc = await page.getTextContent();
+      const pageText = tc.items
+        .map((item) => ('str' in item ? item.str : ''))
+        .join(' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (pageText) chunks.push(pageText);
+    }
+
+    const combined = chunks.join('\n\n').trim();
+    const alphaCount = (combined.match(/[a-zA-ZäöüÄÖÜß]/g) || []).length;
+
+    // Image-only scanned PDF fallback: render page 1 onto canvas and run local Tesseract OCR
+    if (alphaCount < 25 && typeof document !== 'undefined' && pdf.numPages >= 1) {
+      onProgress?.(55, 'Scan-PDF erkannt – starte lokale Texterkennung (OCR)...');
+      const firstPage = await pdf.getPage(1);
+      const viewport = firstPage.getViewport({ scale: 2.0 });
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.ceil(viewport.width);
+      canvas.height = Math.ceil(viewport.height);
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        await firstPage.render({ canvasContext: ctx, viewport }).promise;
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.88);
+        const ocrText = await runOnDeviceOcr(
+          [{ id: 'pdf_p1', dataUrl, rotation: 0, filter: 'original', label: 'Seite 1' }],
+          onProgress
+        );
+        await pdf.destroy();
+        return `${fallbackHint}\n${ocrText}`.trim();
+      }
+    }
+
+    await pdf.destroy();
+    return `${fallbackHint}\n${combined}`.trim();
+  } catch {
+    return extractQuickPdfText(blob, fallbackHint);
+  }
+}
+
 function detectDate(text: string): string {
   const today = new Date().toISOString().slice(0, 10);
   const iso = text.match(/\b(202[0-9])[-./](0[1-9]|1[0-2])[-./](0[1-9]|[12]\d|3[01])\b/);
@@ -161,12 +268,14 @@ export function classifyDocumentLocally(params: {
   config: DocPilotConfig;
   rules: LearningRule[];
   caseNumberHint?: number;
+  preserveExtension?: string;
 }): AnalysisResult {
   const { config } = params;
   const activeFolders = config.folders.filter((f) => !f.isArchive);
   const combined = `${params.filenameHint}\n${params.text}`;
   const low = combined.toLowerCase();
 
+  const ext = params.preserveExtension !== undefined ? params.preserveExtension : '.pdf';
   const date = detectDate(combined);
   const amount = detectAmount(combined);
   const person = detectPerson(combined, config);
@@ -189,7 +298,7 @@ export function classifyDocumentLocally(params: {
         alternatives: ['00_Posteingang', config.taxFolderPath].filter((p) => p !== rule.targetPath),
         confidence: 98,
         reason: `Gelernte Ablageregel erkannt („${rule.pattern}“).`,
-        suggestedFilename: `${date}_${sender}_${slugTopic}.pdf`,
+        suggestedFilename: `${date}_${sender}_${slugTopic}${ext}`,
         taxShortcut: Boolean(rule.taxShortcut),
         kfzShortcutPath: rule.kfzVehiclePath,
         matchedRuleId: rule.id,
@@ -212,6 +321,8 @@ export function classifyDocumentLocally(params: {
     !isPkvBescheid;
   const isKfzVersicherung =
     /(kfz-?versicherung|kraftfahrtversicherung|schadenfreiheitsklasse|vollkasko|teilkasko|evb)/i.test(combined);
+  const isTravelConfirmation =
+    /(reservation|buchungsbest[äa]tigung|reservierung|booking confirmation|check-in|flight|hotel)/i.test(combined);
 
   let docKind: DocCategoryKind = 'allgemein';
   let suggestedPath = '00_Posteingang';
@@ -290,6 +401,13 @@ export function classifyDocumentLocally(params: {
             hits.push(kw);
           }
         }
+        if (isTravelConfirmation) {
+          const folderHaystack = `${folder.path} ${folder.keywords.join(' ')}`.toLowerCase();
+          if (/(reisen|flug|hotel)/.test(folderHaystack)) {
+            score += 3;
+            hits.push('Reservierung/Bestätigung');
+          }
+        }
         if (folder.person && folder.person === person) score += 2;
         return { folder, score, hits };
       })
@@ -299,7 +417,7 @@ export function classifyDocumentLocally(params: {
     if (best && best.score >= 2) {
       suggestedPath = best.folder.path;
       confidence = Math.min(95, 72 + best.score * 4);
-      reason = `Schlagwörter erkannt (${best.hits.slice(0, 3).join(', ')}) → ${best.folder.description}.`;
+      reason = `Schlagwörter erkannt (${Array.from(new Set(best.hits)).slice(0, 3).join(', ')}) → ${best.folder.description}.`;
       alternatives = scored
         .slice(1, 3)
         .filter((s) => s.score > 0)
@@ -340,7 +458,7 @@ export function classifyDocumentLocally(params: {
               ? 'KFZ-Versicherung'
               : sanitizeSlug(params.filenameHint.replace(/\.[^.]+$/, '') || 'Dokument');
 
-  const suggestedFilename = `${date}${caseIdPart}_${sender}_${docLabel}${amtPart}${personPart}.pdf`.replace(
+  const suggestedFilename = `${date}${caseIdPart}_${sender}_${docLabel}${amtPart}${personPart}${ext}`.replace(
     /_+/g,
     '_'
   );

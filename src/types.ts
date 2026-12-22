@@ -175,6 +175,33 @@ export interface InboxMailItem {
   rawTextBody?: string;
 }
 
+export interface DriveInboxItem {
+  id: string;
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  modifiedTime: string;
+  webViewLink?: string;
+}
+
+export interface IncomingDocument {
+  blob: Blob | null;
+  filename: string;
+  textHint?: string;
+  sourceLabel: string;
+  sourceDriveFileId?: string;
+  sourceDriveFolderId?: string;
+  sourceMimeType?: string;
+}
+
+export interface IncomingImageBatch {
+  pages: ScanPage[];
+  sourceLabel: string;
+  sourceDriveFileId?: string;
+  sourceDriveFolderId?: string;
+  sourceFilename?: string;
+}
+
 export interface ConfirmActionState {
   title: string;
   actionLabel: string;

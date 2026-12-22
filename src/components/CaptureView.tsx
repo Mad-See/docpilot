@@ -9,23 +9,34 @@ import {
   FileText,
   FolderOpen,
   Image as ImageIcon,
+  Inbox,
   Mail,
+  RefreshCw,
   RotateCw,
   Sparkles,
   Trash2,
 } from 'lucide-react';
 import {
   classifyDocumentLocally,
-  extractQuickPdfText,
+  extractDocumentText,
   runOnDeviceOcr,
 } from '../services/documentAnalyzer';
-import { checkDuplicateInFolder, createDriveShortcut, uploadPdfToFolder } from '../services/driveService';
+import {
+  checkDuplicateInFolder,
+  createDriveShortcut,
+  moveAndRenameFileInDrive,
+  trashDriveFile,
+  uploadPdfToFolder,
+} from '../services/driveService';
 import { parseEmlFile } from '../services/gmailService';
 import { buildEmailTextPdf, buildMultiPagePdf } from '../services/pdfBuilder';
 import type {
   AnalysisResult,
   ConfirmActionState,
   DocPilotConfig,
+  DriveInboxItem,
+  IncomingDocument,
+  IncomingImageBatch,
   LearningRule,
   PersonId,
   PkvCase,
@@ -35,11 +46,11 @@ import { normalizeProfileType } from '../types';
 import { FolderPickerModal } from './FolderPickerModal';
 import { GoogleAuthorizeButton } from './GoogleAuthorizeButton';
 
-interface IncomingDocument {
-  blob: Blob;
-  filename: string;
-  textHint?: string;
-  sourceLabel: string;
+interface SourceDriveMeta {
+  fileId: string;
+  folderId: string;
+  mimeType: string;
+  isConvertedFromImage: boolean;
 }
 
 interface Props {
@@ -50,8 +61,13 @@ interface Props {
   pkvCases: PkvCase[];
   incomingDoc: IncomingDocument | null;
   onClearIncomingDoc: () => void;
-  incomingImages: ScanPage[] | null;
+  incomingImages: IncomingImageBatch | null;
   onClearIncomingImages: () => void;
+  posteingangItems: DriveInboxItem[];
+  posteingangBusyId: string | null;
+  loadingPosteingang: boolean;
+  onOpenDriveInboxItem: (item: DriveInboxItem) => Promise<void>;
+  onRefreshPosteingang: () => Promise<void>;
   onRequestConfirm: (action: ConfirmActionState) => void;
   onCreateSubfolder: (parentPath: string, name: string) => Promise<void>;
   onSaveRule: (rule: LearningRule) => Promise<void>;
@@ -69,6 +85,24 @@ function nextCaseNumber(cases: PkvCase[]): number {
   return max + 1;
 }
 
+function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return '–';
+  if (bytes < 1024) return `${bytes}\u00A0B`;
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))}\u00A0KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1).replace('.', ',')}\u00A0MB`;
+}
+
+function getExtensionToPreserve(name: string, mimeType: string): string {
+  if (mimeType.startsWith('application/vnd.google-apps.')) return '';
+  const m = name.match(/(\.[a-zA-Z0-9]{2,5})$/);
+  if (!m) return '.pdf';
+  const ext = m[1].toLowerCase();
+  if (ext === '.jpg' || ext === '.jpeg' || ext === '.png' || ext === '.heic' || ext === '.webp' || ext === '.eml') {
+    return '.pdf';
+  }
+  return ext;
+}
+
 export function CaptureView({
   isConnected,
   onConnect,
@@ -79,6 +113,11 @@ export function CaptureView({
   onClearIncomingDoc,
   incomingImages,
   onClearIncomingImages,
+  posteingangItems,
+  posteingangBusyId,
+  loadingPosteingang,
+  onOpenDriveInboxItem,
+  onRefreshPosteingang,
   onRequestConfirm,
   onCreateSubfolder,
   onSaveRule,
@@ -92,6 +131,8 @@ export function CaptureView({
 
   const [pages, setPages] = useState<ScanPage[]>([]);
   const [readyPdfBlob, setReadyPdfBlob] = useState<Blob | null>(null);
+  const [sourceDriveMeta, setSourceDriveMeta] = useState<SourceDriveMeta | null>(null);
+  const [trashOriginalAfterConvert, setTrashOriginalAfterConvert] = useState(true);
   const [sourceLabel, setSourceLabel] = useState<string>('');
   const [analyzing, setAnalyzing] = useState(false);
   const [ocrProgress, setOcrProgress] = useState({ pct: 0, text: '' });
@@ -116,6 +157,7 @@ export function CaptureView({
     path: string;
     webViewLink?: string;
     shortcuts: string[];
+    movedFromInbox?: boolean;
   } | null>(null);
 
   useEffect(() => {
@@ -126,21 +168,70 @@ export function CaptureView({
       setPages([]);
       setReadyPdfBlob(incomingDoc.blob);
       setSourceLabel(incomingDoc.sourceLabel);
-      await runAnalysisForBlob(incomingDoc.blob, incomingDoc.filename, incomingDoc.textHint || '');
+
+      const driveMeta: SourceDriveMeta | null =
+        incomingDoc.sourceDriveFileId && incomingDoc.sourceDriveFolderId
+          ? {
+              fileId: incomingDoc.sourceDriveFileId,
+              folderId: incomingDoc.sourceDriveFolderId,
+              mimeType: incomingDoc.sourceMimeType || incomingDoc.blob?.type || 'application/pdf',
+              isConvertedFromImage: false,
+            }
+          : null;
+      setSourceDriveMeta(driveMeta);
+
+      const preserveExt = driveMeta
+        ? getExtensionToPreserve(incomingDoc.filename, driveMeta.mimeType)
+        : getExtensionToPreserve(incomingDoc.filename, incomingDoc.blob?.type || 'application/pdf');
+
+      if (incomingDoc.blob) {
+        await runAnalysisForBlob(incomingDoc.blob, incomingDoc.filename, incomingDoc.textHint || '', preserveExt);
+      } else {
+        // Native Google Doc/Sheet/etc. (text already exported or name-based)
+        setAnalyzing(true);
+        setOcrProgress({ pct: 80, text: 'Bestimme passenden Ordner & Dateinamen...' });
+        try {
+          const res = classifyDocumentLocally({
+            text: incomingDoc.textHint || incomingDoc.filename,
+            filenameHint: incomingDoc.filename,
+            config,
+            rules,
+            caseNumberHint: nextCaseNumber(pkvCases),
+            preserveExtension: preserveExt,
+          });
+          applyAnalysisToForm(res);
+        } catch (e) {
+          setErrorMsg(e instanceof Error ? e.message : 'Analyse fehlgeschlagen.');
+        } finally {
+          setAnalyzing(false);
+          setOcrProgress({ pct: 0, text: '' });
+        }
+      }
       onClearIncomingDoc();
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [incomingDoc]);
 
-  // Route Android-shared images through pages -> buildMultiPagePdf() to strip EXIF metadata & emit real PDF
+  // Route Android-shared or Drive-inbox images through pages -> buildMultiPagePdf() to strip EXIF & emit real PDF
   useEffect(() => {
-    if (!incomingImages || incomingImages.length === 0) return;
+    if (!incomingImages || incomingImages.pages.length === 0) return;
     setErrorMsg(null);
     setSavedBanner(null);
     setReadyPdfBlob(null);
     setAnalysis(null);
-    setPages(incomingImages);
-    setSourceLabel('Android Teilen (Bild → PDF, EXIF bereinigt)');
+    setPages(incomingImages.pages);
+    setSourceLabel(incomingImages.sourceLabel);
+    if (incomingImages.sourceDriveFileId && incomingImages.sourceDriveFolderId) {
+      setSourceDriveMeta({
+        fileId: incomingImages.sourceDriveFileId,
+        folderId: incomingImages.sourceDriveFolderId,
+        mimeType: 'image/*',
+        isConvertedFromImage: true,
+      });
+      setTrashOriginalAfterConvert(true);
+    } else {
+      setSourceDriveMeta(null);
+    }
     onClearIncomingImages();
   }, [incomingImages, onClearIncomingImages]);
 
@@ -176,6 +267,7 @@ export function CaptureView({
     setErrorMsg(null);
     setSavedBanner(null);
     setReadyPdfBlob(null);
+    setSourceDriveMeta(null);
     setAnalysis(null);
 
     const newPages: ScanPage[] = [];
@@ -200,14 +292,16 @@ export function CaptureView({
     if (!fileList || fileList.length === 0) return;
     setErrorMsg(null);
     setSavedBanner(null);
+    setSourceDriveMeta(null);
 
     const first = fileList[0];
-    if (first.type.startsWith('image/')) {
+    const lowerName = first.name.toLowerCase();
+    if (first.type.startsWith('image/') || /\.(jpg|jpeg|png|webp|gif|heic)$/i.test(lowerName)) {
       await handleAddImageFiles(fileList, false);
       return;
     }
 
-    if (first.name.toLowerCase().endsWith('.eml') || first.type === 'message/rfc822') {
+    if (lowerName.endsWith('.eml') || first.type === 'message/rfc822') {
       setAnalyzing(true);
       setOcrProgress({ pct: 35, text: 'Lese E-Mail (.eml) und erstelle PDF...' });
       try {
@@ -217,7 +311,7 @@ export function CaptureView({
         setReadyPdfBlob(pdfBlob);
         setSourceLabel('E-Mail (.eml → PDF)');
         const textHint = `${parsed.from}\n${parsed.subject}\n${parsed.date}\n${parsed.body}`;
-        await runAnalysisForBlob(pdfBlob, `${parsed.subject}.pdf`, textHint);
+        await runAnalysisForBlob(pdfBlob, `${parsed.subject}.pdf`, textHint, '.pdf');
       } catch (e) {
         setErrorMsg(e instanceof Error ? e.message : 'E-Mail konnte nicht verarbeitet werden.');
       } finally {
@@ -228,22 +322,34 @@ export function CaptureView({
 
     setPages([]);
     setReadyPdfBlob(first);
-    setSourceLabel(`PDF-Datei (${Math.max(1, Math.round(first.size / 1024))}\u00A0KB)`);
-    await runAnalysisForBlob(first, first.name, first.name);
+    const isPdf = lowerName.endsWith('.pdf') || first.type === 'application/pdf';
+    setSourceLabel(
+      `${isPdf ? 'PDF-Datei' : 'Datei'} (${formatBytes(first.size)})`
+    );
+    const preserveExt = getExtensionToPreserve(first.name, first.type || '');
+    await runAnalysisForBlob(first, first.name, first.name, preserveExt);
   };
 
-  const runAnalysisForBlob = async (blob: Blob, fname: string, textHint: string) => {
+  const runAnalysisForBlob = async (
+    blob: Blob,
+    fname: string,
+    textHint: string,
+    preserveExtension = '.pdf'
+  ) => {
     setAnalyzing(true);
-    setOcrProgress({ pct: 45, text: 'Extrahiere Dokumenttext...' });
+    setOcrProgress({ pct: 25, text: 'Extrahiere Dokumenttext lokal...' });
     try {
-      const text = await extractQuickPdfText(blob, textHint);
-      setOcrProgress({ pct: 80, text: 'Bestimme passenden Ordner & Dateinamen...' });
+      const text = await extractDocumentText(blob, textHint, (pct, msg) =>
+        setOcrProgress({ pct, text: msg })
+      );
+      setOcrProgress({ pct: 90, text: 'Bestimme passenden Ordner & Dateinamen...' });
       const res = classifyDocumentLocally({
         text,
         filenameHint: fname,
         config,
         rules,
         caseNumberHint: nextCaseNumber(pkvCases),
+        preserveExtension,
       });
       applyAnalysisToForm(res);
     } catch (e) {
@@ -268,6 +374,7 @@ export function CaptureView({
         config,
         rules,
         caseNumberHint: nextCaseNumber(pkvCases),
+        preserveExtension: '.pdf',
       });
       applyAnalysisToForm(res);
     } catch (e) {
@@ -295,7 +402,7 @@ export function CaptureView({
   };
 
   const handleSaveToDrive = async () => {
-    if (!readyPdfBlob || !analysis) return;
+    if ((!readyPdfBlob && !sourceDriveMeta) || !analysis) return;
     setErrorMsg(null);
 
     const folderEntry = config.folders.find((f) => f.path === targetPath);
@@ -306,17 +413,40 @@ export function CaptureView({
       return;
     }
 
-    const finalName = filename.trim().endsWith('.pdf') ? filename.trim() : `${filename.trim()}.pdf`;
+    const isNativeGoogleFile = Boolean(
+      sourceDriveMeta &&
+        !sourceDriveMeta.isConvertedFromImage &&
+        sourceDriveMeta.mimeType.startsWith('application/vnd.google-apps.')
+    );
+    const trimmedName = filename.trim();
+    const hasExtension = /\.[a-zA-Z0-9]{2,5}$/.test(trimmedName);
+    const finalName = isNativeGoogleFile
+      ? trimmedName
+      : hasExtension
+        ? trimmedName
+        : `${trimmedName}.pdf`;
+
+    const isMoveFromInbox = Boolean(sourceDriveMeta && !sourceDriveMeta.isConvertedFromImage);
+    const isConvertFromInbox = Boolean(sourceDriveMeta && sourceDriveMeta.isConvertedFromImage);
+
     const details: string[] = [];
     let itemCount = 1;
 
     try {
-      const dups = await checkDuplicateInFolder(finalName, folderEntry.id);
-      if (dups.length > 0) {
-        details.push(`Achtung: Eine Datei namens „${finalName}“ existiert bereits in diesem Ordner!`);
+      if (!isMoveFromInbox || sourceDriveMeta?.folderId !== folderEntry.id) {
+        const dups = await checkDuplicateInFolder(finalName, folderEntry.id);
+        if (dups.length > 0) {
+          details.push(`Achtung: Eine Datei namens „${finalName}“ existiert bereits in diesem Ordner!`);
+        }
       }
     } catch {
       // handled in confirm
+    }
+
+    if (isMoveFromInbox) {
+      details.push('Die bestehende Datei wird ohne Duplikat aus 00_Posteingang verschoben & umbenannt.');
+    } else if (isConvertFromInbox && trashOriginalAfterConvert) {
+      details.push('Das konvertierte Original-Bild in 00_Posteingang wird anschließend in den Papierkorb verschoben.');
     }
 
     if (taxShortcut && targetPath !== config.taxFolderPath) {
@@ -345,26 +475,46 @@ export function CaptureView({
     }
 
     onRequestConfirm({
-      title: 'In Google Drive speichern',
-      actionLabel: 'PDF hochladen & Verknüpfungen anlegen',
+      title: isMoveFromInbox ? 'Aus 00_Posteingang einsortieren' : 'In Google Drive speichern',
+      actionLabel: isMoveFromInbox
+        ? 'Aus 00_Posteingang verschieben & umbenennen'
+        : 'PDF hochladen & Verknüpfungen anlegen',
       targetDescription: `Dokumente/${targetPath}/${finalName}`,
       itemCount,
       details,
       onConfirm: async () => {
-        const uploaded = await uploadPdfToFolder(readyPdfBlob, finalName, folderEntry.id);
+        let resultFile: { id: string; name: string; webViewLink?: string };
+
+        if (isMoveFromInbox && sourceDriveMeta) {
+          resultFile = await moveAndRenameFileInDrive(
+            sourceDriveMeta.fileId,
+            finalName,
+            sourceDriveMeta.folderId,
+            folderEntry.id
+          );
+        } else {
+          if (!readyPdfBlob) {
+            throw new Error('Keine Datei zum Hochladen vorhanden.');
+          }
+          resultFile = await uploadPdfToFolder(readyPdfBlob, finalName, folderEntry.id);
+          if (isConvertFromInbox && sourceDriveMeta && trashOriginalAfterConvert) {
+            await trashDriveFile(sourceDriveMeta.fileId);
+          }
+        }
+
         const createdShortcuts: string[] = [];
 
         if (taxShortcut && targetPath !== config.taxFolderPath) {
           const taxFolder = config.folders.find((f) => f.path === config.taxFolderPath);
           if (taxFolder?.id) {
-            await createDriveShortcut(uploaded.id, finalName, taxFolder.id);
+            await createDriveShortcut(resultFile.id, finalName, taxFolder.id);
             createdShortcuts.push(config.taxFolderPath);
           }
         }
         if (kfzShortcutPath && kfzShortcutPath !== targetPath) {
           const kfzFolder = config.folders.find((f) => f.path === kfzShortcutPath);
           if (kfzFolder?.id) {
-            await createDriveShortcut(uploaded.id, finalName, kfzFolder.id);
+            await createDriveShortcut(resultFile.id, finalName, kfzFolder.id);
             createdShortcuts.push(kfzShortcutPath);
           }
         }
@@ -406,7 +556,7 @@ export function CaptureView({
             b80Amount: 0,
             b80DocId: '',
             b80DocName: '',
-            invoiceDriveFileId: uploaded.id,
+            invoiceDriveFileId: resultFile.id,
             invoiceFilename: finalName,
             invoiceFolderPath: targetPath,
             archived: false,
@@ -424,7 +574,7 @@ export function CaptureView({
             if (analysis.docKind === 'beihilfe_bescheid') {
               updated.beihilfeAmount = amt;
               updated.beihilfeReimbursedDate = docDate;
-              updated.beihilfeDocId = uploaded.id;
+              updated.beihilfeDocId = resultFile.id;
               updated.beihilfeDocName = finalName;
               const expected80 = Number((existing.totalAmount * 0.8).toFixed(2));
               if (existingType === 'kind_80_20_b80' && amt < expected80 - 0.5) {
@@ -436,13 +586,13 @@ export function CaptureView({
             } else if (analysis.docKind === 'pkv_bescheid') {
               updated.pkvAmount = amt;
               updated.pkvReimbursedDate = docDate;
-              updated.pkvDocId = uploaded.id;
+              updated.pkvDocId = resultFile.id;
               updated.pkvDocName = finalName;
               updated.pkvStatus = 'erstattet';
             } else if (analysis.docKind === 'b80_bescheid') {
               updated.b80Amount = amt;
               updated.b80ReimbursedDate = docDate;
-              updated.b80DocId = uploaded.id;
+              updated.b80DocId = resultFile.id;
               updated.b80DocName = finalName;
               updated.b80Status = 'erstattet';
             }
@@ -462,14 +612,20 @@ export function CaptureView({
           });
         }
 
+        if (sourceDriveMeta) {
+          await onRefreshPosteingang();
+        }
+
         setSavedBanner({
           filename: finalName,
           path: targetPath,
-          webViewLink: uploaded.webViewLink,
+          webViewLink: resultFile.webViewLink,
           shortcuts: createdShortcuts,
+          movedFromInbox: isMoveFromInbox,
         });
         setPages([]);
         setReadyPdfBlob(null);
+        setSourceDriveMeta(null);
         setAnalysis(null);
       },
     });
@@ -478,6 +634,7 @@ export function CaptureView({
   const resetCapture = () => {
     setPages([]);
     setReadyPdfBlob(null);
+    setSourceDriveMeta(null);
     setAnalysis(null);
     setErrorMsg(null);
     setSavedBanner(null);
@@ -489,17 +646,18 @@ export function CaptureView({
         <div>
           <h1 className="page-title">Dokument erfassen</h1>
           <p className="page-subtitle">
-            Briefe (1–N Seiten), Screenshots, PDFs oder E-Mails lokal analysieren &amp; direkt ablegen.
+            Briefe (1–N Seiten), Screenshots, PDFs, E-Mails oder Dateien aus <span className="mono">00_Posteingang</span> ablegen.
           </p>
         </div>
         {inboxCount > 0 && (
           <button type="button" className="btn btn-sage btn-sm" onClick={onOpenInbox}>
-            <Mail size={15} />
-            {inboxCount} neue Mail-Dokumente
+            <Inbox size={15} />
+            {inboxCount} offen im Posteingang
           </button>
         )}
       </div>
 
+      {/* Hidden inputs: NO restrictive `accept` on fileInputRef so iOS/Android/Drive NEVER grey out PDFs! */}
       <input
         ref={cameraInputRef}
         type="file"
@@ -525,7 +683,6 @@ export function CaptureView({
       <input
         ref={fileInputRef}
         type="file"
-        accept="application/pdf,image/*,.eml,message/rfc822"
         style={{ display: 'none' }}
         onChange={(e) => {
           void handleGenericFiles(e.target.files);
@@ -544,7 +701,11 @@ export function CaptureView({
         <div className="alert success" role="status">
           <CheckCircle2 size={20} style={{ flexShrink: 0, marginTop: 1 }} />
           <div className="stack-sm" style={{ flex: 1, gap: 4 }}>
-            <strong>Erfolgreich in Google Drive gespeichert!</strong>
+            <strong>
+              {savedBanner.movedFromInbox
+                ? 'Aus 00_Posteingang verschoben & einsortiert!'
+                : 'Erfolgreich in Google Drive gespeichert!'}
+            </strong>
             <div className="mono text-xs" style={{ overflowWrap: 'anywhere' }}>
               Dokumente/{savedBanner.path}/{savedBanner.filename}
             </div>
@@ -576,6 +737,64 @@ export function CaptureView({
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Quick Banner for Google Drive 00_Posteingang items */}
+      {pages.length === 0 && !analysis && !analyzing && isConnected && posteingangItems.length > 0 && (
+        <div
+          className="card stack-sm"
+          style={{ background: 'var(--bg-sage)', borderColor: '#c5dfd6' }}
+        >
+          <div className="row-between-wrap">
+            <div className="row" style={{ gap: 8 }}>
+              <Inbox size={18} color="#155E4B" style={{ flexShrink: 0 }} />
+              <strong style={{ color: 'var(--primary)' }}>
+                00_Posteingang ({posteingangItems.length} offene{' '}
+                {posteingangItems.length === 1 ? 'Datei' : 'Dateien'})
+              </strong>
+            </div>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={loadingPosteingang}
+              onClick={() => void onRefreshPosteingang()}
+            >
+              <RefreshCw size={14} />
+              {loadingPosteingang ? '...' : 'Neu laden'}
+            </button>
+          </div>
+
+          <div className="stack-sm">
+            {posteingangItems.slice(0, 3).map((item) => (
+              <div key={item.id} className="card-subtle responsive-card-row" style={{ background: 'var(--bg-card)' }}>
+                <div className="grow-text">
+                  <div className="mono text-sm" style={{ fontWeight: 600, overflowWrap: 'anywhere' }}>
+                    {item.name}
+                  </div>
+                  <div className="text-xs text-muted">
+                    {item.modifiedTime ? item.modifiedTime.slice(0, 10) : '–'} · {formatBytes(item.sizeBytes)}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm mobile-full-btn nowrap"
+                  disabled={posteingangBusyId === item.id}
+                  onClick={() => void onOpenDriveInboxItem(item)}
+                >
+                  {posteingangBusyId === item.id ? 'Lädt...' : 'Analysieren →'}
+                </button>
+              </div>
+            ))}
+          </div>
+
+          {posteingangItems.length > 3 && (
+            <div>
+              <button type="button" className="btn btn-sm" onClick={onOpenInbox}>
+                Alle {posteingangItems.length} Dateien im Posteingang anzeigen
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -622,21 +841,21 @@ export function CaptureView({
               <FileText size={22} />
             </div>
             <div>
-              <div style={{ fontWeight: 700, fontSize: 15 }}>PDF oder E-Mail (.eml)</div>
+              <div style={{ fontWeight: 700, fontSize: 15 }}>PDF, Datei oder E-Mail</div>
               <div className="text-xs text-muted" style={{ marginTop: 2 }}>
-                Downloads, Outlook-Mails, Anhänge
+                Alle Dateien (.pdf, .eml, Downloads, Drive)
               </div>
             </div>
           </button>
 
           <button type="button" className="action-tile" onClick={onOpenInbox}>
             <div className="action-tile-icon">
-              <Mail size={22} />
+              <Inbox size={22} />
             </div>
             <div>
-              <div style={{ fontWeight: 700, fontSize: 15 }}>Smart-Inbox</div>
+              <div style={{ fontWeight: 700, fontSize: 15 }}>Posteingang</div>
               <div className="text-xs text-muted" style={{ marginTop: 2 }}>
-                Outlook (.eml) &amp; optionales Gmail-Label
+                00_Posteingang, .eml &amp; optionales Gmail
               </div>
             </div>
           </button>
@@ -781,6 +1000,9 @@ export function CaptureView({
                 Ablage-Vorschlag
               </h2>
               <span className="pill success">{analysis.confidence}&nbsp;% sicher</span>
+              {sourceDriveMeta && !sourceDriveMeta.isConvertedFromImage && (
+                <span className="pill primary">Aus 00_Posteingang (wird verschoben)</span>
+              )}
               {sourceLabel && <span className="pill">{sourceLabel}</span>}
             </div>
             <button type="button" className="btn btn-sm" onClick={resetCapture}>
@@ -947,6 +1169,24 @@ export function CaptureView({
           </div>
 
           <div className="stack-sm">
+            {sourceDriveMeta?.isConvertedFromImage && (
+              <label className="toggle-row">
+                <div>
+                  <div style={{ fontWeight: 600, fontSize: 14 }}>
+                    Original-Bild in 00_Posteingang in den Papierkorb verschieben
+                  </div>
+                  <div className="text-xs text-muted">
+                    Verhindert Duplikate, nachdem die bereinigte PDF erstellt wurde.
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={trashOriginalAfterConvert}
+                  onChange={(e) => setTrashOriginalAfterConvert(e.target.checked)}
+                />
+              </label>
+            )}
+
             <label className="toggle-row">
               <div>
                 <div style={{ fontWeight: 600, fontSize: 14 }}>Steuer-Verknüpfung (2026)</div>
@@ -1036,32 +1276,38 @@ export function CaptureView({
                 style={{ flex: '1 1 220px' }}
                 onClick={() => void handleSaveToDrive()}
               >
-                Bestätigen &amp; in Google Drive speichern
+                {sourceDriveMeta && !sourceDriveMeta.isConvertedFromImage
+                  ? 'Bestätigen & einsortieren (verschieben)'
+                  : 'Bestätigen & in Google Drive speichern'}
               </button>
-              <button
-                type="button"
-                className="btn"
-                title="PDF lokal speichern"
-                onClick={handleDownloadPdfLocally}
-              >
-                <Download size={16} />
-                PDF lokal
-              </button>
+              {readyPdfBlob && (
+                <button
+                  type="button"
+                  className="btn"
+                  title="PDF lokal speichern"
+                  onClick={handleDownloadPdfLocally}
+                >
+                  <Download size={16} />
+                  PDF lokal
+                </button>
+              )}
             </div>
           ) : (
             <div className="stack-sm">
               <div className="alert warning">
                 <AlertCircle size={18} style={{ flexShrink: 0, marginTop: 1 }} />
                 <div>
-                  Dein PDF &amp; der Ablagevorschlag sind fertig! Verbinde dich jetzt mit Google, um direkt in <strong>Dokumente/</strong> zu speichern – oder lade das PDF lokal herunter.
+                  Dein Dokument &amp; der Ablagevorschlag sind fertig! Verbinde dich jetzt mit Google, um direkt in <strong>Dokumente/</strong> zu speichern – oder lade die Datei lokal herunter.
                 </div>
               </div>
               <div className="action-bar">
                 <GoogleAuthorizeButton onClick={onConnect} label="Mit Google verbinden & speichern" />
-                <button type="button" className="btn" onClick={handleDownloadPdfLocally}>
-                  <Download size={16} />
-                  PDF herunterladen
-                </button>
+                {readyPdfBlob && (
+                  <button type="button" className="btn" onClick={handleDownloadPdfLocally}>
+                    <Download size={16} />
+                    PDF herunterladen
+                  </button>
+                )}
               </div>
             </div>
           )}

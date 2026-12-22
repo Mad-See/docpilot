@@ -4,7 +4,7 @@ import {
   Camera,
   FileCheck2,
   HeartPulse,
-  Mail,
+  Inbox,
   Settings,
 } from 'lucide-react';
 import { CaptureView } from './components/CaptureView';
@@ -17,7 +17,10 @@ import { DEFAULT_CONFIG } from './data/driveFolders';
 import {
   clearPinnedConfigPin,
   createSubfolderInDrive,
+  downloadDriveFileBlob,
+  exportGoogleDocAsText,
   getPinnedConfigMeta,
+  listFilesInFolder,
   loadAppConfigFromDrive,
   loadLearningRulesFromDrive,
   pinVerifiedConfig,
@@ -44,7 +47,10 @@ import {
 import type {
   ConfirmActionState,
   DocPilotConfig,
+  DriveInboxItem,
   InboxMailItem,
+  IncomingDocument,
+  IncomingImageBatch,
   LearningRule,
   PkvCase,
   ScanPage,
@@ -90,20 +96,27 @@ export function App() {
   const [sheetUrl, setSheetUrl] = useState<string | null>(null);
   const [syncingSheet, setSyncingSheet] = useState(false);
 
+  // Google Drive 00_Posteingang monitoring state
+  const [posteingangItems, setPosteingangItems] = useState<DriveInboxItem[]>([]);
+  const [loadingPosteingang, setLoadingPosteingang] = useState(false);
+  const [posteingangError, setPosteingangError] = useState<string | null>(null);
+  const [posteingangBusyId, setPosteingangBusyId] = useState<string | null>(null);
+
+  // Optional Gmail Smart-Inbox state
   const [inboxItems, setInboxItems] = useState<InboxMailItem[]>([]);
   const [ignoredMailIds, setIgnoredMailIds] = useState<string[]>(() => loadIgnoredMailIds());
   const [loadingInbox, setLoadingInbox] = useState(false);
   const [inboxError, setInboxError] = useState<string | null>(null);
 
-  const [incomingDoc, setIncomingDoc] = useState<{
-    blob: Blob;
-    filename: string;
-    textHint?: string;
-    sourceLabel: string;
-  } | null>(null);
-  const [incomingImages, setIncomingImages] = useState<ScanPage[] | null>(null);
+  const [incomingDoc, setIncomingDoc] = useState<IncomingDocument | null>(null);
+  const [incomingImages, setIncomingImages] = useState<IncomingImageBatch | null>(null);
 
   const [confirmAction, setConfirmAction] = useState<ConfirmActionState | null>(null);
+
+  const posteingangFolderId = useMemo(
+    () => config.folders.find((f) => f.path === '00_Posteingang')?.id || '',
+    [config.folders]
+  );
 
   const clearSensitiveState = useCallback(() => {
     setIsConnected(false);
@@ -111,6 +124,9 @@ export function App() {
     setConfigLoadedFromDrive(false);
     setConfig(DEFAULT_CONFIG);
     setPkvCases([]);
+    setPosteingangItems([]);
+    setPosteingangError(null);
+    setPosteingangBusyId(null);
     setInboxItems([]);
     setRules([]);
     setSheetId(null);
@@ -159,7 +175,10 @@ export function App() {
             }
 
             if (imagePages.length > 0) {
-              setIncomingImages(imagePages);
+              setIncomingImages({
+                pages: imagePages,
+                sourceLabel: 'Android Teilen (Bild → PDF, EXIF bereinigt)',
+              });
               setTab('capture');
             } else if (firstNonImage) {
               setIncomingDoc({
@@ -193,7 +212,6 @@ export function App() {
         }
       })();
     } else if ('caches' in window) {
-      // Proactively purge any unencrypted files left behind by interrupted shares
       void caches.delete(SHARE_CACHE_NAME).catch(() => {});
     }
   }, []);
@@ -220,6 +238,27 @@ export function App() {
       }
     },
     [clearSensitiveState]
+  );
+
+  const refreshPosteingang = useCallback(
+    async (cfgOverride?: DocPilotConfig) => {
+      const targetCfg = cfgOverride || config;
+      const folderId = targetCfg.folders.find((f) => f.path === '00_Posteingang')?.id || '';
+      if (!folderId) return;
+      setLoadingPosteingang(true);
+      setPosteingangError(null);
+      try {
+        const items = await listFilesInFolder(folderId);
+        setPosteingangItems(items);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '00_Posteingang konnte nicht geladen werden.';
+        setPosteingangError(msg);
+        if (msg.includes('401')) handleApiError(err);
+      } finally {
+        setLoadingPosteingang(false);
+      }
+    },
+    [config, handleApiError]
   );
 
   const syncPkvSheet = useCallback(
@@ -252,8 +291,9 @@ export function App() {
       if (activeCfg.gesundheitFolderId) {
         await syncPkvSheet(activeCfg.gesundheitFolderId);
       }
+      void refreshPosteingang(activeCfg);
     },
-    [syncPkvSheet]
+    [refreshPosteingang, syncPkvSheet]
   );
 
   const refreshGmailInbox = useCallback(async () => {
@@ -272,6 +312,81 @@ export function App() {
     }
   }, [handleApiError]);
 
+  const handleOpenDriveInboxItem = useCallback(
+    async (item: DriveInboxItem) => {
+      if (!posteingangFolderId) {
+        setPosteingangError('Ordner-ID für 00_Posteingang fehlt.');
+        return;
+      }
+      setPosteingangBusyId(item.id);
+      setPosteingangError(null);
+      try {
+        if (item.mimeType.startsWith('image/')) {
+          const blob = await downloadDriveFileBlob(item.id);
+          const dataUrl = await blobToDataUrl(blob);
+          setIncomingImages({
+            pages: [
+              {
+                id: `drive_${item.id}`,
+                dataUrl,
+                rotation: 0,
+                filter: 'document',
+                label: item.name,
+              },
+            ],
+            sourceLabel: '00_Posteingang (Bild → PDF)',
+            sourceDriveFileId: item.id,
+            sourceDriveFolderId: posteingangFolderId,
+            sourceFilename: item.name,
+          });
+          setTab('capture');
+        } else if (item.mimeType === 'application/vnd.google-apps.document') {
+          const exportedText = await exportGoogleDocAsText(item.id);
+          setIncomingDoc({
+            blob: null,
+            filename: item.name,
+            textHint: `${item.name}\n${exportedText}`,
+            sourceLabel: '00_Posteingang (Google Doc)',
+            sourceDriveFileId: item.id,
+            sourceDriveFolderId: posteingangFolderId,
+            sourceMimeType: item.mimeType,
+          });
+          setTab('capture');
+        } else if (item.mimeType.startsWith('application/vnd.google-apps.')) {
+          setIncomingDoc({
+            blob: null,
+            filename: item.name,
+            textHint: item.name,
+            sourceLabel: '00_Posteingang (Google-Datei)',
+            sourceDriveFileId: item.id,
+            sourceDriveFolderId: posteingangFolderId,
+            sourceMimeType: item.mimeType,
+          });
+          setTab('capture');
+        } else {
+          const blob = await downloadDriveFileBlob(item.id);
+          setIncomingDoc({
+            blob,
+            filename: item.name,
+            textHint: item.name,
+            sourceLabel: 'Google Drive · 00_Posteingang',
+            sourceDriveFileId: item.id,
+            sourceDriveFolderId: posteingangFolderId,
+            sourceMimeType: item.mimeType,
+          });
+          setTab('capture');
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Datei aus 00_Posteingang konnte nicht geöffnet werden.';
+        setPosteingangError(msg);
+        if (msg.includes('401')) handleApiError(err);
+      } finally {
+        setPosteingangBusyId(null);
+      }
+    },
+    [handleApiError, posteingangFolderId]
+  );
+
   const handleConnectGoogle = useCallback(async () => {
     setAuthBanner(null);
     if (!getConfiguredClientId()) {
@@ -286,7 +401,6 @@ export function App() {
       setIsConnected(true);
       setGmailConnected(hasGmailAccess());
 
-      // Load private docpilot_config.json safely (pinned or owned-by-me, else prompt confirmation)
       const driveResult = await loadAppConfigFromDrive().catch((err) => {
         console.warn('Config load warning:', err);
         return null;
@@ -315,7 +429,6 @@ export function App() {
           await applyVerifiedConfig(driveResult.config);
         }
       }
-      // NOTE: Gmail is intentionally NOT queried at login (least-privilege incremental OAuth).
     } catch (err) {
       handleApiError(err);
     }
@@ -423,6 +536,8 @@ export function App() {
     [inboxItems, ignoredMailIds]
   );
 
+  const combinedInboxCount = posteingangItems.length + visibleInboxItems.length;
+
   const handleIgnoreMail = (id: string) => {
     const next = [...ignoredMailIds, id];
     setIgnoredMailIds(next);
@@ -449,7 +564,7 @@ export function App() {
   const navItems: Array<{ key: TabKey; label: string; icon: typeof Camera; badge?: number; warn?: boolean }> = [
     { key: 'capture', label: 'Erfassen', icon: Camera },
     { key: 'pkv', label: 'Erstattungen', icon: HeartPulse, badge: openActionCasesCount || undefined, warn: true },
-    { key: 'inbox', label: 'Smart-Inbox', icon: Mail, badge: visibleInboxItems.length || undefined },
+    { key: 'inbox', label: 'Posteingang', icon: Inbox, badge: combinedInboxCount || undefined },
     { key: 'settings', label: 'Einstellungen', icon: Settings },
   ];
 
@@ -556,12 +671,17 @@ export function App() {
             onClearIncomingDoc={() => setIncomingDoc(null)}
             incomingImages={incomingImages}
             onClearIncomingImages={() => setIncomingImages(null)}
+            posteingangItems={posteingangItems}
+            posteingangBusyId={posteingangBusyId}
+            loadingPosteingang={loadingPosteingang}
+            onOpenDriveInboxItem={handleOpenDriveInboxItem}
+            onRefreshPosteingang={() => refreshPosteingang()}
             onRequestConfirm={setConfirmAction}
             onCreateSubfolder={handleCreateSubfolder}
             onSaveRule={handleSaveRule}
             onUpsertPkvCase={handleUpsertPkvCase}
             onOpenInbox={() => setTab('inbox')}
-            inboxCount={visibleInboxItems.length}
+            inboxCount={combinedInboxCount}
           />
         )}
 
@@ -585,6 +705,13 @@ export function App() {
             gmailConnected={gmailConnected}
             onConnect={() => void handleConnectGoogle()}
             onConnectGmail={handleConnectGmail}
+            posteingangFolderId={posteingangFolderId}
+            posteingangItems={posteingangItems}
+            loadingPosteingang={loadingPosteingang}
+            posteingangError={posteingangError}
+            posteingangBusyId={posteingangBusyId}
+            onRefreshPosteingang={() => refreshPosteingang()}
+            onOpenDriveInboxItem={handleOpenDriveInboxItem}
             items={visibleInboxItems}
             loading={loadingInbox}
             error={inboxError}
