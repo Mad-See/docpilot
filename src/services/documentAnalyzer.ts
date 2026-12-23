@@ -321,8 +321,20 @@ export function classifyDocumentLocally(params: {
     !isPkvBescheid;
   const isKfzVersicherung =
     /(kfz-?versicherung|kraftfahrtversicherung|schadenfreiheitsklasse|vollkasko|teilkasko|evb)/i.test(combined);
-  const isTravelConfirmation =
-    /(reservation|buchungsbest[äa]tigung|reservierung|booking confirmation|check-in|flight|hotel)/i.test(combined);
+  const isTravelBooking =
+    /(flug|flight|boarding|bordkarte|flughafen|airline|hotel|airbnb|ferienwohnung|mietwagen|reisebest[äa]tigung|urlaub|check-?in)/i.test(
+      combined
+    );
+  const hasFlightOrHotel =
+    /(flug|flight|boarding|bordkarte|flughafen|airline|hotel|airbnb|ferienwohnung|mietwagen|reisebest[äa]tigung)/i.test(
+      combined
+    );
+  const isLeisureBooking =
+    /(therme|mineralbad|wellness|massage|sauna|\bspa\b|konzert|eintritt|museum|kino|restaurant|tischreservierung|ausflug|gutschein|ticket|dauerkarte|veranstaltung|event)/i.test(
+      combined
+    );
+  const isGenericReservation =
+    /(reservation|reservierung|buchungsbest[äa]tigung|booking confirmation|terminbest[äa]tigung)/i.test(combined);
 
   let docKind: DocCategoryKind = 'allgemein';
   let suggestedPath = '00_Posteingang';
@@ -401,9 +413,21 @@ export function classifyDocumentLocally(params: {
             hits.push(kw);
           }
         }
-        if (isTravelConfirmation) {
-          const folderHaystack = `${folder.path} ${folder.keywords.join(' ')}`.toLowerCase();
+        const leafName = (folder.path.split('/').pop() || '').toLowerCase();
+        const folderHaystack = `${leafName} ${folder.keywords.join(' ')}`.toLowerCase();
+        if (isTravelBooking && (!isLeisureBooking || hasFlightOrHotel)) {
           if (/(reisen|flug|hotel)/.test(folderHaystack)) {
+            score += 4;
+            hits.push('Reisebuchung');
+          }
+        }
+        if (isLeisureBooking) {
+          if (/(freizeit|events|buchungen|tickets|gutscheine)/.test(folderHaystack)) {
+            score += 4;
+            hits.push('Freizeit/Buchung');
+          }
+        } else if (isGenericReservation && !isTravelBooking) {
+          if (/(freizeit|events|buchungen|tickets|gutscheine)/.test(folderHaystack)) {
             score += 3;
             hits.push('Reservierung/Bestätigung');
           }
